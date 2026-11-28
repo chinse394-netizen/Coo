@@ -25034,9 +25034,60 @@ run(function()
 				local frameTime = 1 / 60
 				local dbg = {sent = 0, locked = 0, confirmed = 0, resets = 0, ghosts = 0, extra = 0, dist = 0}
 				local dbgClock = os.clock()
+				-- Hit position claim from catvane: target is lag compensated and our own
+				-- position is claimed from a short trail, so the server accepts the hit.
+				local trailTimes, trailPositions = {}, {}
+				local claimLag, selfLag, lagCap, claimMargin, trailLength = 0.05, 0.09, 8, 1, 0.3
+				local selfClaim = Vector3.zero
+				local function trackTrail(position, now)
+					local count = #trailTimes
+					if count > 0 and now - trailTimes[count] > 0.25 then
+						table.clear(trailTimes)
+						table.clear(trailPositions)
+					end
+					table.insert(trailTimes, now)
+					table.insert(trailPositions, position)
+					while #trailTimes > 2 and now - trailTimes[2] >= trailLength do
+						table.remove(trailTimes, 1)
+						table.remove(trailPositions, 1)
+					end
+				end
+				local function getTrailPosition(moment, fallback)
+					local count = #trailTimes
+					if count == 0 then
+						return fallback
+					end
+					if moment <= trailTimes[1] then
+						return trailPositions[1]
+					end
+					for i = count, 2, -1 do
+						if trailTimes[i - 1] <= moment then
+							local span = trailTimes[i] - trailTimes[i - 1]
+							local alpha = span > 0 and (moment - trailTimes[i - 1]) / span or 1
+							return trailPositions[i - 1]:Lerp(trailPositions[i], math.clamp(alpha, 0, 1))
+						end
+					end
+					return trailPositions[count]
+				end
+				local function getClaim(seen, velocity, reach, fallback)
+					local offset = velocity * claimLag
+					if offset.Magnitude > lagCap then
+						offset = offset.Unit * lagCap
+					end
+					local targetPosition = seen - offset
+					selfClaim = getTrailPosition(os.clock() - selfLag, fallback)
+					local delta = targetPosition - selfClaim
+					local direction = delta.Magnitude > 0.001 and delta.Unit or Vector3.new(0, -1, 0)
+					local hitPosition = targetPosition - direction * math.min(delta.Magnitude, reach - claimMargin)
+					return targetPosition, hitPosition, direction
+				end
 				local ghostPending, ghostDelay, ghostHold, ghostStep, ghostCount, ghostWindow = {}, 0, 0, 0, 0, 0
 				Killaura:Clean(runService.Heartbeat:Connect(function(delta)
 					lockFrame = delta
+					local trailRoot = store.rootpart or (entitylib.isAlive and entitylib.character.RootPart)
+					if trailRoot then
+						trackTrail(trailRoot.Position, os.clock())
+					end
 					frameTime += (math.clamp(delta, 1 / 240, 0.1) - frameTime) * 0.1
 				end))
 				-- Reads when the server processed each hit and keeps our hits on its tick grid.
@@ -25230,8 +25281,9 @@ run(function()
 											end
 										end
 										local sent = pcall(function()
-											local currentPosition = actualRoot.Position
-											local currentDirection = CFrame.lookAt(selfpos, currentPosition).LookVector
+											local sendPosition = store.rootpart and store.rootpart.Position or selfpos
+											local reach = tonumber(meta.sword.attackRange) or 14.4
+											local currentPosition, hitPosition, currentDirection = getClaim(actualRoot.Position, v.RootPart.AssemblyLinearVelocity, reach, sendPosition)
 											-- Keep the local sword controller's attack timestamp in sync
 											-- with the remote request for faster client hit registration.
 											bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
@@ -25241,11 +25293,11 @@ run(function()
 												entityInstance = v.Character,
 												validate = {
 													raycast = {
-														cameraPosition = {value = selfpos},
+														cameraPosition = {value = hitPosition},
 														cursorDirection = {value = currentDirection}
 													},
 													targetPosition = {value = currentPosition},
-													selfPosition = {value = selfpos}
+													selfPosition = {value = hitPosition}
 												}
 											}
 											-- One SwordHit event per hit, same as catvane.
@@ -25253,7 +25305,7 @@ run(function()
 											table.insert(ghostPending, tick() + math.max(0.3, lplr:GetNetworkPing() * 2 + 0.3))
 											dbg.sent += 1
 											dbg.locked += locked and 1 or 0
-											dbg.dist = math.max(dbg.dist, (selfpos - currentPosition).Magnitude)
+											dbg.dist = math.max(dbg.dist, (sendPosition - actualRoot.Position).Magnitude)
 										end)
 										if sent then
 											store.attackReach = (delta.Magnitude * 100) // 1 / 100
