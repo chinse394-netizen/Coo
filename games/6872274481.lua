@@ -25091,20 +25091,16 @@ run(function()
 					end
 					frameTime += (math.clamp(delta, 1 / 240, 0.1) - frameTime) * 0.1
 				end))
-				-- Reads when the server processed each hit and keeps our hits on its tick grid.
-				Killaura:Clean(vapeEvents.EntityDamageEvent.Event:Connect(function(damageTable)
-					if damageTable.fromEntity ~= lplr.Character or damageTable.damageType ~= 0 then
+				local function readStamp(entityInstance, tries)
+					if not Killaura.Enabled then
 						return
 					end
-					-- A confirmed hit clears the oldest unconfirmed one.
-					if ghostPending[1] then
-						table.remove(ghostPending, 1)
-					end
-					if not damageTable.entityInstance then
-						return
-					end
-					local stamp = damageTable.entityInstance:GetAttribute('LastDamageTakenTime')
+					local stamp = entityInstance:GetAttribute('LastDamageTakenTime')
 					if type(stamp) ~= 'number' or stamp <= lockStamp then
+						-- The attribute can arrive a moment after the damage event. Look again shortly.
+						if tries < 5 then
+							task.delay(0.01, readStamp, entityInstance, tries + 1)
+						end
 						return
 					end
 					for index, send in lockSends do
@@ -25130,6 +25126,19 @@ run(function()
 							dbg.extra = extra
 							break
 						end
+					end
+				end
+				-- Reads when the server processed each hit and keeps our hits on its tick grid.
+				Killaura:Clean(vapeEvents.EntityDamageEvent.Event:Connect(function(damageTable)
+					if damageTable.fromEntity ~= lplr.Character or damageTable.damageType ~= 0 then
+						return
+					end
+					-- A confirmed hit clears the oldest unconfirmed one.
+					if ghostPending[1] then
+						table.remove(ghostPending, 1)
+					end
+					if damageTable.entityInstance then
+						readStamp(damageTable.entityInstance, 0)
 					end
 				end))
 				local lastTool
