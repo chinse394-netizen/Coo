@@ -24769,6 +24769,7 @@ run(function()
 	local HitMargin
 	local UncapFPS
 	local HitDebug
+	local SendTwice
 	local oldFpsCap
 	local AngleSlider
 	local MaxTargets
@@ -25302,6 +25303,9 @@ run(function()
 											}
 											-- One SwordHit event per hit, same as catvane.
 											fireSwordHit(payload)
+											if SendTwice.Enabled then
+												fireSwordHit(payload)
+											end
 											table.insert(ghostPending, tick() + math.max(0.3, lplr:GetNetworkPing() * 2 + 0.3))
 											dbg.sent += 1
 											dbg.locked += locked and 1 or 0
@@ -25460,6 +25464,11 @@ run(function()
 		Name = 'Uncap FPS',
 		Default = true,
 		Tooltip = 'Sets the FPS cap to 1000 while on.\nMore FPS = hits leave closer to on time.'
+	})
+	SendTwice = Killaura:CreateToggle({
+		Name = 'Send hit twice',
+		Default = false,
+		Tooltip = 'Sends the SwordHit event two times per hit. Catvane sends one.'
 	})
 	HitDebug = Killaura:CreateToggle({
 		Name = 'Hit debug',
