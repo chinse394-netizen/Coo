@@ -24766,8 +24766,9 @@ run(function()
 	local AttackRange
 	local UpdateRate
 	local AttackRate
-	local HitMargin
-	local EventsPerHit
+	local HitGap
+	local BackupDelay
+	local SendAhead
 	local UncapFPS
 	local oldFpsCap
 	local AngleSlider
@@ -24956,6 +24957,9 @@ run(function()
 				end
 
 				local nextAttack = 0
+				-- Server time we expect the last hit to land, and when the backup packet goes out.
+				local predLast = 0
+				local backupAt = nil
 				local lastTool
 				local lastErrorWarn = 0
 				repeat
@@ -25017,49 +25021,64 @@ run(function()
 									local now = os.clock()
 									local holdingSword = handItem and handItem.Value == sword.tool
 									local targetAlive = v.Character and v.Character.Parent and entitylib.isVulnerable(v)
-									if AttackRemote and actualRoot and holdingSword and targetAlive and now >= nextAttack and not isFuryPotionInUse() then
-										-- One hit = one server sword cooldown (same window the other aura
-										-- modules use). Spread EventsPerHit attack events evenly across it,
-										-- so each hit sends exactly that many SwordHit events.
-										local hitWindow = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
-										local attackInterval = math.max(hitWindow / EventsPerHit.Value + (HitMargin.Value / 1000), 0.03)
-										nextAttack = now + attackInterval + 0.002
-										if not Swing.Enabled and not LegitAura.Enabled then
-											bedwars.SwordController:playSwordEffect(meta, false)
-											if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
-												bedwars.ScytheController:playLocalAnimation()
-											end
-
-											if vape.ThreadFix then
-												setthreadidentity(8)
-											end
+									local serverNow = workspace:GetServerTimeNow()
+									if AttackRemote and actualRoot and holdingSword and targetAlive and not isFuryPotionInUse() then
+										local function sendHit()
+											return pcall(function()
+												local currentPosition = actualRoot.Position
+												local currentDirection = CFrame.lookAt(selfpos, currentPosition).LookVector
+												-- Keep the local sword controller's attack timestamp in sync
+												-- with the remote request for faster client hit registration.
+												bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
+												AttackRemote:FireServer({
+													weapon = sword.tool,
+													chargedAttack = {chargeRatio = 0},
+													entityInstance = v.Character,
+													validate = {
+														raycast = {
+															cameraPosition = {value = selfpos},
+															cursorDirection = {value = currentDirection}
+														},
+														targetPosition = {value = currentPosition},
+														selfPosition = {value = selfpos}
+													}
+												})
+											end)
 										end
-										local sent = pcall(function()
-											local currentPosition = actualRoot.Position
-											local currentDirection = CFrame.lookAt(selfpos, currentPosition).LookVector
-											-- Keep the local sword controller's attack timestamp in sync
-											-- with the remote request for faster client hit registration.
-											bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
-											AttackRemote:FireServer({
-												weapon = sword.tool,
-												chargedAttack = {chargeRatio = 0},
-												entityInstance = v.Character,
-												validate = {
-													raycast = {
-														cameraPosition = {value = selfpos},
-														cursorDirection = {value = currentDirection}
-													},
-													targetPosition = {value = currentPosition},
-													selfPosition = {value = selfpos}
-												}
-											})
-										end)
-										if sent then
-											store.attackReach = (delta.Magnitude * 100) // 1 / 100
-											store.attackReachUpdate = tick() + 1
-										else
-											-- Do not wait out a full attack interval after a failed remote.
-											nextAttack = now + (1 / math.clamp(UpdateRate.Value, 60, 120))
+										-- Backup packet: lands about one server tick after the main one,
+										-- so a main packet that arrived a hair early still turns into a hit.
+										if backupAt and serverNow >= backupAt then
+											backupAt = nil
+											sendHit()
+										end
+										-- Plan from the later of: the server's last confirmed hit, or the hit we expect landed.
+										local lastHit = v.Character and tonumber(v.Character:GetAttribute('LastDamageTakenTime')) or 0
+										local base = math.max(lastHit, predLast)
+										local swordSpeed = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
+										local hitGap = (HitGap.Value / 1000) * (swordSpeed / 0.3)
+										local ahead = SendAhead.Value / 1000
+										if serverNow >= base + hitGap - ahead then
+											predLast = serverNow + ahead
+											backupAt = BackupDelay.Value > 0 and serverNow + BackupDelay.Value / 1000 or nil
+											if not Swing.Enabled and not LegitAura.Enabled then
+												bedwars.SwordController:playSwordEffect(meta, false)
+												if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
+													bedwars.ScytheController:playLocalAnimation()
+												end
+
+												if vape.ThreadFix then
+													setthreadidentity(8)
+												end
+											end
+											local sent = sendHit()
+											if sent then
+												store.attackReach = (delta.Magnitude * 100) // 1 / 100
+												store.attackReachUpdate = tick() + 1
+											else
+												-- Failed remote: retry on the next loop.
+												predLast = 0
+												backupAt = nil
+											end
 										end
 									end
 								end
@@ -25195,20 +25214,29 @@ run(function()
 		Suffix = ' hits',
 		Tooltip = 'Speed cap. Your sword cooldown sets the real max.'
 	})
-	HitMargin = Killaura:CreateSlider({
-		Name = 'Hit margin',
-		Min = -30,
-		Max = 40,
-		Default = 0,
+	HitGap = Killaura:CreateSlider({
+		Name = 'Hit gap (ms)',
+		Min = 270,
+		Max = 320,
+		Default = 285,
 		Suffix = 'ms',
-		Tooltip = 'ms added to each hit.\nNegative = faster, more rejected hits.\nPositive = slower, safer.'
+		Tooltip = 'Time between hits for a 0.3s sword.\nServer floor is 283ms (17 ticks).'
 	})
-	EventsPerHit = Killaura:CreateSlider({
-		Name = 'SwordHit events per hit',
-		Min = 1,
-		Max = 6,
-		Default = 2,
-		Tooltip = 'SwordHit events sent for each hit\n(one sword cooldown, about 0.3s).'
+	BackupDelay = Killaura:CreateSlider({
+		Name = 'Backup packet (ms)',
+		Min = 0,
+		Max = 50,
+		Default = 20,
+		Suffix = 'ms',
+		Tooltip = 'Second packet this long after each hit,\nin case the first lands early. 0 = off.'
+	})
+	SendAhead = Killaura:CreateSlider({
+		Name = 'Send ahead (ms)',
+		Min = 0,
+		Max = 100,
+		Default = 35,
+		Suffix = 'ms',
+		Tooltip = 'Your one-way ping to the server.\nRaise it if hits come late, lower it if they get rejected.'
 	})
 	UncapFPS = Killaura:CreateToggle({
 		Name = 'Uncap FPS',
