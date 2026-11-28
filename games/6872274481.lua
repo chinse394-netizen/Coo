@@ -24768,6 +24768,7 @@ run(function()
 	local AttackRate
 	local HitMargin
 	local UncapFPS
+	local HitDebug
 	local oldFpsCap
 	local AngleSlider
 	local MaxTargets
@@ -25031,6 +25032,8 @@ run(function()
 				local lockSends = {}
 				local lockFrame = 0
 				local frameTime = 1 / 60
+				local dbg = {sent = 0, locked = 0, confirmed = 0, resets = 0, ghosts = 0, extra = 0, dist = 0}
+				local dbgClock = os.clock()
 				local ghostPending, ghostDelay, ghostHold, ghostStep, ghostCount, ghostWindow = {}, 0, 0, 0, 0, 0
 				Killaura:Clean(runService.Heartbeat:Connect(function(delta)
 					lockFrame = delta
@@ -25071,6 +25074,8 @@ run(function()
 								lockTarget += extra * SwordLock.Tick - (lockSearch and 0 or SwordLock.Nudge)
 							end
 							lockStamp = stamp
+							dbg.confirmed += 1
+							dbg.extra = extra
 							break
 						end
 					end
@@ -25145,6 +25150,7 @@ run(function()
 									while ghostPending[1] and tick() > ghostPending[1] do
 										table.remove(ghostPending, 1)
 										ghosted = true
+										dbg.ghosts += 1
 									end
 									if ghosted then
 										ghostCount = (tick() < ghostWindow and ghostCount or 0) + 1
@@ -25158,6 +25164,11 @@ run(function()
 										ghostHold = tick() + 10
 										ghostDelay = math.max(ghostDelay - 0.003, 0)
 									end
+									if HitDebug.Enabled and os.clock() - dbgClock >= 2 then
+										warn(string.format('[KillauraV2] sent %d (locked %d) confirmed %d resets %d ghosts %d lastExtra %d maxDist %.1f ping %.0fms fps %.0f ghostDelay %.3f lockSearch %s', dbg.sent, dbg.locked, dbg.confirmed, dbg.resets, dbg.ghosts, dbg.extra, dbg.dist, lplr:GetNetworkPing() * 1000, 1 / math.max(frameTime, 0.0001), ghostDelay, tostring(lockSearch)))
+										dbg.sent, dbg.locked, dbg.confirmed, dbg.resets, dbg.ghosts, dbg.dist = 0, 0, 0, 0, 0, 0
+										dbgClock = os.clock()
+									end
 									local hitDelay = math.max(spacing + ghostDelay + (HitMargin.Value / 1000), HitBudget)
 									local deadline
 									if locked then
@@ -25165,6 +25176,7 @@ run(function()
 										local latest = lockSends[#lockSends]
 										if latest and not latest.done and os.clock() - lockSent > 0.25 + lockFrame * 2 then
 											latest.done = true
+											dbg.resets += 1
 											lockStamp = 0
 											lockOffset = nil
 											lockSearch = true
@@ -25239,6 +25251,9 @@ run(function()
 											-- One SwordHit event per hit, same as catvane.
 											fireSwordHit(payload)
 											table.insert(ghostPending, tick() + math.max(0.3, lplr:GetNetworkPing() * 2 + 0.3))
+											dbg.sent += 1
+											dbg.locked += locked and 1 or 0
+											dbg.dist = math.max(dbg.dist, (selfpos - currentPosition).Magnitude)
 										end)
 										if sent then
 											store.attackReach = (delta.Magnitude * 100) // 1 / 100
@@ -25393,6 +25408,11 @@ run(function()
 		Name = 'Uncap FPS',
 		Default = true,
 		Tooltip = 'Sets the FPS cap to 1000 while on.\nMore FPS = hits leave closer to on time.'
+	})
+	HitDebug = Killaura:CreateToggle({
+		Name = 'Hit debug',
+		Default = false,
+		Tooltip = 'Prints hit timing stats to the console every 2 seconds.'
 	})
 	MaxTargets = Killaura:CreateSlider({
 		Name = 'Max targets',
