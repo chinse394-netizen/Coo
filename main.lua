@@ -46,6 +46,11 @@ local function downloadFile(path, func)
 end
 
 local function finishLoading()
+	-- If Coo was executed again while this copy was still loading, the newer run has already
+	-- removed this copy (its methods are gone). Stop here instead of erroring on vape:Load.
+	if shared.vape ~= vape then
+		return
+	end
 	vape.Init = nil
 	vape:Load()
 	task.spawn(function()
