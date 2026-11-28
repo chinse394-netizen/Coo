@@ -25034,8 +25034,9 @@ run(function()
 				local lockSends = {}
 				local lockFrame = 0
 				local frameTime = 1 / 60
-				local dbg = {sent = 0, locked = 0, confirmed = 0, resets = 0, ghosts = 0, extra = 0, dist = 0, ivMin = 9, ivMax = 0, late = 0, lastSend = 0}
+				local dbg = {sent = 0, locked = 0, confirmed = 0, resets = 0, ghosts = 0, extra = 0, dist = 0, ivMin = 9, ivMax = 0, late = 0, lastSend = 0, soft = 0}
 				local dbgClock = os.clock()
+				local lastSoftGhost = 0
 				-- Hit position claim from catvane: target is lag compensated and our own
 				-- position is claimed from a short trail, so the server accepts the hit.
 				local trailTimes, trailPositions = {}, {}
@@ -25109,7 +25110,7 @@ run(function()
 							send.done = true
 							local previous = lockSends[index - 1]
 							local extra = 0
-							if previous and previous.done and lockStamp > 0 then
+							if previous and previous.done and not previous.ghost and lockStamp > 0 then
 								extra = math.round((stamp - lockStamp) / SwordLock.Tick) - math.round((send.srv - previous.srv) / SwordLock.Tick)
 							end
 							local offset = stamp - send.srv
@@ -25227,8 +25228,8 @@ run(function()
 										ghostDelay = math.max(ghostDelay - 0.003, 0)
 									end
 									if HitDebug.Enabled and os.clock() - dbgClock >= 2 then
-										warn(string.format('[KillauraV2] sent %d (locked %d) confirmed %d resets %d ghosts %d lastExtra %d maxDist %.1f interval %.0f-%.0fms lateMax %.1fms ping %.0fms fps %.0f ghostDelay %.3f lockSearch %s', dbg.sent, dbg.locked, dbg.confirmed, dbg.resets, dbg.ghosts, dbg.extra, dbg.dist, dbg.ivMin * 1000, dbg.ivMax * 1000, dbg.late * 1000, lplr:GetNetworkPing() * 1000, 1 / math.max(frameTime, 0.0001), ghostDelay, tostring(lockSearch)))
-										dbg.sent, dbg.locked, dbg.confirmed, dbg.resets, dbg.ghosts, dbg.dist = 0, 0, 0, 0, 0, 0
+										warn(string.format('[KillauraV2] sent %d (locked %d) confirmed %d resets %d soft %d ghosts %d lastExtra %d maxDist %.1f interval %.0f-%.0fms lateMax %.1fms ping %.0fms fps %.0f ghostDelay %.3f lockSearch %s', dbg.sent, dbg.locked, dbg.confirmed, dbg.resets, dbg.soft, dbg.ghosts, dbg.extra, dbg.dist, dbg.ivMin * 1000, dbg.ivMax * 1000, dbg.late * 1000, lplr:GetNetworkPing() * 1000, 1 / math.max(frameTime, 0.0001), ghostDelay, tostring(lockSearch)))
+										dbg.sent, dbg.locked, dbg.confirmed, dbg.resets, dbg.ghosts, dbg.dist, dbg.soft = 0, 0, 0, 0, 0, 0, 0
 										dbg.ivMin, dbg.ivMax, dbg.late = 9, 0, 0
 										dbgClock = os.clock()
 									end
@@ -25239,12 +25240,20 @@ run(function()
 										local latest = lockSends[#lockSends]
 										if latest and not latest.done and os.clock() - lockSent > 0.25 + lockFrame * 2 then
 											latest.done = true
-											dbg.resets += 1
-											lockStamp = 0
-											lockOffset = nil
-											lockSearch = true
-											lockSpace = SwordLock.Tick * 17 + SwordLock.Drift
-											lockTarget = lockSent + SwordLock.Ghost
+											latest.ghost = true
+											if not lockSearch and os.clock() - lastSoftGhost > 1.5 then
+												-- One lost hit while the lock is steady: keep the lock and just use the next slot.
+												lastSoftGhost = os.clock()
+												dbg.soft += 1
+											else
+												lastSoftGhost = os.clock()
+												dbg.resets += 1
+												lockStamp = 0
+												lockOffset = nil
+												lockSearch = true
+												lockSpace = SwordLock.Tick * 17 + SwordLock.Drift
+												lockTarget = lockSent + SwordLock.Ghost
+											end
 										end
 										if lockTarget > 0 and os.clock() - lockTarget > 0.05 then
 											if os.clock() - lockTarget < 10 then
