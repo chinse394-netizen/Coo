@@ -24767,7 +24767,6 @@ run(function()
 	local UpdateRate
 	local AttackRate
 	local HitMargin
-	local EventsPerHit
 	local UncapFPS
 	local oldFpsCap
 	local AngleSlider
@@ -24819,7 +24818,18 @@ run(function()
 		return spacing, scale, gap, math.max(speed * fury - SwordTiming.CooldownCorrection, 0), stock
 	end
 	-- catvape's lowest hit spacing from the remote rate limit (its fallback is 1200 per minute).
-	local HitBudget = 60 / 1200
+	local HitBudget = 0.2
+	-- Server tick lock from catvane (HitregTiming.Lock*). Hits are spaced 17 server ticks apart.
+	local SwordLock = {
+		Tick = 1 / 60,
+		Drift = 0.004,
+		Nudge = 0.0005,
+		Phase = 0.0085,
+		Edge = 0.0035,
+		Floor = 0.25,
+		Ghost = 0.3,
+		Ping = 0.2
+	}
 
 	local function getFuryScale()
 		local character = lplr.Character
@@ -25016,6 +25026,45 @@ run(function()
 
 				local nextAttack = 0
 				local swingCooldown, lastHit = 0, 0
+				local lockTarget, lockSent, lockStamp, lockSearch, lockOffset = 0, 0, 0, true, nil
+				local lockSpace = SwordLock.Tick * 17 + SwordLock.Drift
+				local lockSends = {}
+				local lockFrame = 0
+				Killaura:Clean(runService.Heartbeat:Connect(function(delta)
+					lockFrame = delta
+				end))
+				-- Reads when the server processed each hit and keeps our hits on its tick grid.
+				Killaura:Clean(vapeEvents.EntityDamageEvent.Event:Connect(function(damageTable)
+					if damageTable.fromEntity ~= lplr.Character or damageTable.damageType ~= 0 or not damageTable.entityInstance then
+						return
+					end
+					local stamp = damageTable.entityInstance:GetAttribute('LastDamageTakenTime')
+					if type(stamp) ~= 'number' or stamp <= lockStamp then
+						return
+					end
+					for index, send in lockSends do
+						if not send.done and stamp >= send.srv - 0.05 and stamp <= send.srv + 0.24 then
+							send.done = true
+							local previous = lockSends[index - 1]
+							local extra = 0
+							if previous and previous.done and lockStamp > 0 then
+								extra = math.round((stamp - lockStamp) / SwordLock.Tick) - math.round((send.srv - previous.srv) / SwordLock.Tick)
+							end
+							local offset = stamp - send.srv
+							local spike = lockSearch and extra == 1 and lockOffset ~= nil and (lockOffset - SwordLock.Drift + SwordLock.Tick - offset) > SwordLock.Edge
+							lockOffset = offset - (lockSearch and extra > 0 and extra * SwordLock.Tick or 0)
+							if extra == 1 and lockSearch and not spike then
+								lockSearch = false
+								lockSpace = SwordLock.Tick * 17
+								lockTarget += SwordLock.Tick - SwordLock.Drift * 0.5 - SwordLock.Phase
+							elseif extra >= 1 and extra <= 45 then
+								lockTarget += extra * SwordLock.Tick - (lockSearch and 0 or SwordLock.Nudge)
+							end
+							lockStamp = stamp
+							break
+						end
+					end
+				end))
 				local lastTool
 				local lastErrorWarn = 0
 				repeat
@@ -25077,25 +25126,59 @@ run(function()
 									local now = os.clock()
 									local holdingSword = handItem and handItem.Value == sword.tool
 									local targetAlive = v.Character and v.Character.Parent and entitylib.isVulnerable(v)
-									-- Hit timing from the catvape killaura: spacing, gap and the game's own sword cooldown.
+									-- Hit timing from the catvane killaura.
 									local swordSpeed = tonumber(meta.sword.attackSpeed) or 0.3
-									local events = EventsPerHit.Value
-									local spacing, _, gapMin, attackCooldown = SwordTiming.Calculate(swordSpeed, getFuryScale(), true, HitBudget)
-									local hitDelay = math.max(spacing / events + (HitMargin.Value / 1000), HitBudget)
-									local deadline = math.max(nextAttack, swingCooldown + hitDelay)
-									if events == 1 then
+									local locked = swordSpeed == 0.3 and lplr:GetNetworkPing() < SwordLock.Ping
+									local spacing, _, gapMin, attackCooldown = SwordTiming.Calculate(swordSpeed, getFuryScale(), false, HitBudget)
+									local hitDelay = math.max(spacing + (HitMargin.Value / 1000), HitBudget)
+									local deadline
+									if locked then
+										-- Server tick lock: a hit the server never confirmed resets the lock.
+										local latest = lockSends[#lockSends]
+										if latest and not latest.done and os.clock() - lockSent > 0.25 + lockFrame * 2 then
+											latest.done = true
+											lockStamp = 0
+											lockOffset = nil
+											lockSearch = true
+											lockSpace = SwordLock.Tick * 17 + SwordLock.Drift
+											lockTarget = lockSent + SwordLock.Ghost
+										end
+										if lockTarget > 0 and os.clock() - lockTarget > 0.05 then
+											if os.clock() - lockTarget < 10 then
+												lockTarget += math.ceil((os.clock() - lockTarget) / SwordLock.Tick) * SwordLock.Tick
+											else
+												lockTarget, lockStamp, lockSearch, lockOffset = 0, 0, true, nil
+												lockSpace = SwordLock.Tick * 17 + SwordLock.Drift
+											end
+										end
+										deadline = math.max(nextAttack, lastHit + SwordLock.Floor, lockTarget)
+									else
+										-- Plain catvane timing: spacing, minimum gap and the game's own sword cooldown.
 										local gameCooldown = math.max((bedwars.SwordController.lastAttack + attackCooldown) - workspace:GetServerTimeNow(), 0)
-										deadline = math.max(deadline, lastHit + gapMin + (HitMargin.Value / 1000), now + gameCooldown)
+										deadline = math.max(nextAttack, swingCooldown + hitDelay, lastHit + gapMin + (HitMargin.Value / 1000), now + gameCooldown)
 									end
 									-- Wait out the last few ms exactly, so the hit leaves on time.
-									if deadline > now and deadline - now < 0.012 then
+									if deadline > now and deadline - now < math.min(math.max(lockFrame, 0.005), 0.25) then
 										repeat until os.clock() >= deadline
 										now = os.clock()
 									end
 									if AttackRemote and actualRoot and holdingSword and targetAlive and now >= deadline and not isFuryPotionInUse() then
-										-- Schedule from the last deadline so frame delay does not stack up (catvape does the same).
-										swingCooldown = math.max(swingCooldown + hitDelay, now - 0.017)
 										lastHit = now
+										if locked then
+											local sendNow = os.clock()
+											if lockTarget == 0 or math.abs(sendNow - lockTarget) > 0.05 then
+												lockTarget = sendNow
+											end
+											lockTarget += lockSpace
+											lockSent = sendNow
+											table.insert(lockSends, {srv = workspace:GetServerTimeNow(), done = false})
+											if #lockSends > 6 then
+												table.remove(lockSends, 1)
+											end
+										else
+											-- Schedule from the last deadline so frame delay does not stack up.
+											swingCooldown = math.max(swingCooldown + hitDelay, now - 0.017)
+										end
 										if not Swing.Enabled and not LegitAura.Enabled then
 											bedwars.SwordController:playSwordEffect(meta, false)
 											if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
@@ -25274,13 +25357,6 @@ run(function()
 		Default = 0,
 		Suffix = 'ms',
 		Tooltip = 'ms added to each hit.\nNegative = faster, more rejected hits.\nPositive = slower, safer.'
-	})
-	EventsPerHit = Killaura:CreateSlider({
-		Name = 'SwordHit events per hit',
-		Min = 1,
-		Max = 6,
-		Default = 1,
-		Tooltip = 'SwordHit events sent for each hit\n(one sword cooldown, about 0.3s).'
 	})
 	UncapFPS = Killaura:CreateToggle({
 		Name = 'Uncap FPS',
