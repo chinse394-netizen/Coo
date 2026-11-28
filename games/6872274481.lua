@@ -24767,10 +24767,8 @@ run(function()
 	local UpdateRate
 	local AttackRate
 	local HitMargin
+	local EventsPerHit
 	local UncapFPS
-	local HitDebug
-	local SendTwice
-	local LegitPositions
 	local oldFpsCap
 	local AngleSlider
 	local MaxTargets
@@ -24798,70 +24796,6 @@ run(function()
 	local runId = 0
 	local AttackRemote
 	local armWrist
-	local AttackHandler
-	-- Sword timing from the catvape killaura (libraries/swordtiming.lua).
-	local SwordTiming = {
-		SafeSpacing = 0.296,
-		HighSpacing = 0.2925,
-		HitFloor = 0.285,
-		GapFloor = 0.2915,
-		CooldownCorrection = (0.017999999225139618 / 10) + 0.013412
-	}
-	local WeaponSpacing = {[0.21] = 0.229, [0.25] = 0.249, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63}
-	function SwordTiming.Calculate(speed, fury, high, budget)
-		local stock = speed == 0.3
-		local normal = high and SwordTiming.HighSpacing or SwordTiming.SafeSpacing
-		local spacing = stock and normal or WeaponSpacing[speed] or speed + 0.03
-		spacing = math.max(spacing * fury, budget)
-		local scale = spacing / (stock and normal or SwordTiming.SafeSpacing)
-		local gap = (scale < 1 and SwordTiming.GapFloor or SwordTiming.HitFloor) * scale
-		if stock and high then
-			gap = math.max(gap, SwordTiming.GapFloor * fury, budget)
-		end
-		return spacing, scale, gap, math.max(speed * fury - SwordTiming.CooldownCorrection, 0), stock
-	end
-	-- catvape's lowest hit spacing from the remote rate limit (its fallback is 1200 per minute).
-	local HitBudget = 0.2
-	-- Server tick lock from catvane (HitregTiming.Lock*). Hits are spaced 17 server ticks apart.
-	local SwordLock = {
-		Tick = 1 / 60,
-		Drift = 0.004,
-		Nudge = 0.0005,
-		Phase = 0.0085,
-		Edge = 0.0035,
-		Floor = 0.25,
-		Ghost = 0.3,
-		Ping = 0.2
-	}
-
-	local function getFuryScale()
-		local character = lplr.Character
-		if character and character:GetAttribute('StatusEffect_fury_potion') then
-			local ok, scale = pcall(function()
-				return 1 - (bedwars.BlackMarketeerBalance.FURY_POTION_ATTACK_SPEED_MULTIPLIER - 1)
-			end)
-			return ok and scale or 1
-		end
-		return 1
-	end
-
-	-- Fires SwordHit the way catvape does: through the Client remote object's SendToServer,
-	-- with a per minute request counter (1200 is catvape's fallback limit).
-	local requestCount, requestReset = 0, 0
-	local function fireSwordHit(payload)
-		if os.clock() - requestReset >= 60 then
-			requestReset = os.clock()
-			requestCount = 0
-		end
-		if requestCount >= 1200 then
-			return
-		end
-		requestCount += 1
-		if AttackHandler and AttackHandler.SendToServer then
-			return AttackHandler:SendToServer(payload)
-		end
-		return AttackRemote:FireServer(payload)
-	end
 
 	-- Returns the viewmodel wrist joint, or nil when it does not exist.
 	local function getWrist()
@@ -24887,12 +24821,6 @@ run(function()
 		end)
 		if ok and remote then
 			AttackRemote = remote
-		end
-		local handlerOk, handler = pcall(function()
-			return bedwars.Client:Get(remotes.AttackEntity)
-		end)
-		if handlerOk and handler then
-			AttackHandler = handler
 		end
 	end
 
@@ -25028,121 +24956,6 @@ run(function()
 				end
 
 				local nextAttack = 0
-				local swingCooldown, lastHit = 0, 0
-				local lockTarget, lockSent, lockStamp, lockSearch, lockOffset = 0, 0, 0, true, nil
-				local lockSpace = SwordLock.Tick * 17 + SwordLock.Drift
-				local lockSends = {}
-				local lockFrame = 0
-				local frameTime = 1 / 60
-				local dbg = {sent = 0, locked = 0, confirmed = 0, resets = 0, ghosts = 0, extra = 0, dist = 0, ivMin = 9, ivMax = 0, late = 0, lastSend = 0, soft = 0}
-				local dbgClock = os.clock()
-				local lastSoftGhost = 0
-				-- Hit position claim from catvane: target is lag compensated and our own
-				-- position is claimed from a short trail, so the server accepts the hit.
-				local trailTimes, trailPositions = {}, {}
-				local claimLag, selfLag, lagCap, claimMargin, trailLength = 0.05, 0.09, 8, 1, 0.3
-				local selfClaim = Vector3.zero
-				local function trackTrail(position, now)
-					local count = #trailTimes
-					if count > 0 and now - trailTimes[count] > 0.25 then
-						table.clear(trailTimes)
-						table.clear(trailPositions)
-					end
-					table.insert(trailTimes, now)
-					table.insert(trailPositions, position)
-					while #trailTimes > 2 and now - trailTimes[2] >= trailLength do
-						table.remove(trailTimes, 1)
-						table.remove(trailPositions, 1)
-					end
-				end
-				local function getTrailPosition(moment, fallback)
-					local count = #trailTimes
-					if count == 0 then
-						return fallback
-					end
-					if moment <= trailTimes[1] then
-						return trailPositions[1]
-					end
-					for i = count, 2, -1 do
-						if trailTimes[i - 1] <= moment then
-							local span = trailTimes[i] - trailTimes[i - 1]
-							local alpha = span > 0 and (moment - trailTimes[i - 1]) / span or 1
-							return trailPositions[i - 1]:Lerp(trailPositions[i], math.clamp(alpha, 0, 1))
-						end
-					end
-					return trailPositions[count]
-				end
-				local function getClaim(seen, velocity, reach, fallback)
-					local offset = velocity * claimLag
-					if offset.Magnitude > lagCap then
-						offset = offset.Unit * lagCap
-					end
-					local targetPosition = seen - offset
-					selfClaim = getTrailPosition(os.clock() - selfLag, fallback)
-					local delta = targetPosition - selfClaim
-					local direction = delta.Magnitude > 0.001 and delta.Unit or Vector3.new(0, -1, 0)
-					local hitPosition = targetPosition - direction * math.min(delta.Magnitude, reach - claimMargin)
-					return targetPosition, hitPosition, direction
-				end
-				local ghostPending, ghostDelay, ghostHold, ghostStep, ghostCount, ghostWindow = {}, 0, 0, 0, 0, 0
-				Killaura:Clean(runService.Heartbeat:Connect(function(delta)
-					lockFrame = delta
-					local trailRoot = store.rootpart or (entitylib.isAlive and entitylib.character.RootPart)
-					if trailRoot then
-						trackTrail(trailRoot.Position, os.clock())
-					end
-					frameTime += (math.clamp(delta, 1 / 240, 0.1) - frameTime) * 0.1
-				end))
-				local function readStamp(entityInstance, tries)
-					if not Killaura.Enabled then
-						return
-					end
-					local stamp = entityInstance:GetAttribute('LastDamageTakenTime')
-					if type(stamp) ~= 'number' or stamp <= lockStamp then
-						-- The attribute can arrive a moment after the damage event. Look again shortly.
-						if tries < 5 then
-							task.delay(0.01, readStamp, entityInstance, tries + 1)
-						end
-						return
-					end
-					for index, send in lockSends do
-						if not send.done and stamp >= send.srv - 0.05 and stamp <= send.srv + 0.24 then
-							send.done = true
-							local previous = lockSends[index - 1]
-							local extra = 0
-							if previous and previous.done and not previous.ghost and lockStamp > 0 then
-								extra = math.round((stamp - lockStamp) / SwordLock.Tick) - math.round((send.srv - previous.srv) / SwordLock.Tick)
-							end
-							local offset = stamp - send.srv
-							local spike = lockSearch and extra == 1 and lockOffset ~= nil and (lockOffset - SwordLock.Drift + SwordLock.Tick - offset) > SwordLock.Edge
-							lockOffset = offset - (lockSearch and extra > 0 and extra * SwordLock.Tick or 0)
-							if extra == 1 and lockSearch and not spike then
-								lockSearch = false
-								lockSpace = SwordLock.Tick * 17
-								lockTarget += SwordLock.Tick - SwordLock.Drift * 0.5 - SwordLock.Phase
-							elseif extra >= 1 and extra <= 45 then
-								lockTarget += extra * SwordLock.Tick - (lockSearch and 0 or SwordLock.Nudge)
-							end
-							lockStamp = stamp
-							dbg.confirmed += 1
-							dbg.extra = extra
-							break
-						end
-					end
-				end
-				-- Reads when the server processed each hit and keeps our hits on its tick grid.
-				Killaura:Clean(vapeEvents.EntityDamageEvent.Event:Connect(function(damageTable)
-					if damageTable.fromEntity ~= lplr.Character or damageTable.damageType ~= 0 then
-						return
-					end
-					-- A confirmed hit clears the oldest unconfirmed one.
-					if ghostPending[1] then
-						table.remove(ghostPending, 1)
-					end
-					if damageTable.entityInstance then
-						readStamp(damageTable.entityInstance, 0)
-					end
-				end))
 				local lastTool
 				local lastErrorWarn = 0
 				repeat
@@ -25204,142 +25017,19 @@ run(function()
 									local now = os.clock()
 									local holdingSword = handItem and handItem.Value == sword.tool
 									local targetAlive = v.Character and v.Character.Parent and entitylib.isVulnerable(v)
-									-- Hit timing from the catvane killaura.
-									local swordSpeed = tonumber(meta.sword.attackSpeed) or 0.3
-									local locked = swordSpeed == 0.3 and lplr:GetNetworkPing() < SwordLock.Ping
-									local spacing, _, gapMin, attackCooldown = SwordTiming.Calculate(swordSpeed, getFuryScale(), false, HitBudget)
-									-- Ghost hits: sends the server never confirmed make us slow down a little.
-									local ghosted = false
-									while ghostPending[1] and tick() > ghostPending[1] do
-										table.remove(ghostPending, 1)
-										ghosted = true
-										dbg.ghosts += 1
-									end
-									if ghosted then
-										ghostCount = (tick() < ghostWindow and ghostCount or 0) + 1
-										ghostWindow = tick() + 5
-										if ghostCount > 1 and tick() > ghostStep then
-											ghostStep = tick() + 1
-											ghostHold = tick() + 10
-											ghostDelay = math.min(ghostDelay + 0.003, 0.1)
-										end
-									elseif ghostDelay > 0 and tick() > ghostHold then
-										ghostHold = tick() + 10
-										ghostDelay = math.max(ghostDelay - 0.003, 0)
-									end
-									if HitDebug.Enabled and os.clock() - dbgClock >= 2 then
-										warn(string.format('[KillauraV2] sent %d (locked %d) confirmed %d resets %d soft %d ghosts %d lastExtra %d maxDist %.1f interval %.0f-%.0fms lateMax %.1fms ping %.0fms fps %.0f ghostDelay %.3f lockSearch %s', dbg.sent, dbg.locked, dbg.confirmed, dbg.resets, dbg.soft, dbg.ghosts, dbg.extra, dbg.dist, dbg.ivMin * 1000, dbg.ivMax * 1000, dbg.late * 1000, lplr:GetNetworkPing() * 1000, 1 / math.max(frameTime, 0.0001), ghostDelay, tostring(lockSearch)))
-										dbg.sent, dbg.locked, dbg.confirmed, dbg.resets, dbg.ghosts, dbg.dist, dbg.soft = 0, 0, 0, 0, 0, 0, 0
-										dbg.ivMin, dbg.ivMax, dbg.late = 9, 0, 0
-										dbgClock = os.clock()
-									end
-									local hitDelay = math.max(spacing + ghostDelay + (HitMargin.Value / 1000), HitBudget)
-									local deadline
-									if locked then
-										-- Server tick lock: a hit the server never confirmed resets the lock.
-										local latest = lockSends[#lockSends]
-										if latest and not latest.done and os.clock() - lockSent > 0.25 + lockFrame * 2 then
-											latest.done = true
-											latest.ghost = true
-											if not lockSearch and os.clock() - lastSoftGhost > 1.5 then
-												-- One lost hit while the lock is steady: keep the lock and just use the next slot.
-												lastSoftGhost = os.clock()
-												dbg.soft += 1
-											else
-												lastSoftGhost = os.clock()
-												dbg.resets += 1
-												lockStamp = 0
-												lockOffset = nil
-												lockSearch = true
-												lockSpace = SwordLock.Tick * 17 + SwordLock.Drift
-												lockTarget = lockSent + SwordLock.Ghost
-											end
-										end
-										if lockTarget > 0 and os.clock() - lockTarget > 0.05 then
-											if os.clock() - lockTarget < 10 then
-												lockTarget += math.ceil((os.clock() - lockTarget) / SwordLock.Tick) * SwordLock.Tick
-											else
-												lockTarget, lockStamp, lockSearch, lockOffset = 0, 0, true, nil
-												lockSpace = SwordLock.Tick * 17 + SwordLock.Drift
-											end
-										end
-										deadline = math.max(nextAttack, lastHit + SwordLock.Floor, lockTarget)
-									else
-										-- Plain catvane timing: spacing, minimum gap and the game's own sword cooldown.
-										local gameCooldown = math.max((bedwars.SwordController.lastAttack + attackCooldown) - workspace:GetServerTimeNow(), 0)
-										deadline = math.max(nextAttack, swingCooldown + hitDelay, lastHit + gapMin + ghostDelay + (HitMargin.Value / 1000), now + gameCooldown)
-									end
-									-- Wait out the last few ms exactly, so the hit leaves on time.
-									if AttackRemote and actualRoot and holdingSword and targetAlive and deadline > now and deadline - now < math.min(locked and math.max(frameTime, lockFrame) or math.min(frameTime, lockFrame), 0.25) then
-										repeat until os.clock() >= deadline
+									-- Wait out the last few ms exactly, so every event leaves on time.
+									if AttackRemote and actualRoot and holdingSword and targetAlive and nextAttack > now and nextAttack - now < 0.006 then
+										repeat until os.clock() >= nextAttack
 										now = os.clock()
 									end
-									if AttackRemote and actualRoot and holdingSword and targetAlive and now >= deadline and not isFuryPotionInUse() then
-										lastHit = now
-										if locked then
-											local sendNow = os.clock()
-											if dbg.lastSend > 0 and sendNow - dbg.lastSend < 1 then
-												dbg.ivMin = math.min(dbg.ivMin, sendNow - dbg.lastSend)
-												dbg.ivMax = math.max(dbg.ivMax, sendNow - dbg.lastSend)
-											end
-											dbg.lastSend = sendNow
-											if lockTarget > 0 and math.abs(sendNow - lockTarget) <= 0.05 then
-												dbg.late = math.max(dbg.late, sendNow - lockTarget)
-											end
-											if lockTarget == 0 or math.abs(sendNow - lockTarget) > 0.05 then
-												lockTarget = sendNow
-											elseif sendNow - lockTarget > 0.008 then
-												-- A frame dip made this hit late. Space the next one from the real send time so it is not early.
-												lockTarget = sendNow
-											end
-											lockTarget += lockSpace
-											lockSent = sendNow
-											table.insert(lockSends, {srv = workspace:GetServerTimeNow(), done = false})
-											if #lockSends > 6 then
-												table.remove(lockSends, 1)
-											end
-										else
-											-- Schedule from the last deadline so frame delay does not stack up.
-											swingCooldown = math.max(swingCooldown + hitDelay, now - 0.017)
-										end
-										local sent = pcall(function()
-											local sendPosition = store.rootpart and store.rootpart.Position or selfpos
-											local reach = tonumber(meta.sword.attackRange) or 14.4
-											local currentPosition, hitPosition, currentDirection = getClaim(actualRoot.Position, v.RootPart.AssemblyLinearVelocity, reach, sendPosition)
-											local cameraPosition = hitPosition
-											if LegitPositions.Enabled then
-												-- Same values the game's own SwordController sends.
-												currentPosition = v.Character:GetPivot().Position
-												hitPosition = lplr.Character and lplr.Character:GetPivot().Position or sendPosition
-												cameraPosition = gameCamera.CFrame.Position
-												currentDirection = CFrame.lookAt(cameraPosition, currentPosition).LookVector
-											end
-											-- Keep the local sword controller's attack timestamp in sync
-											-- with the remote request for faster client hit registration.
-											bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
-											local payload = {
-												weapon = sword.tool,
-												chargedAttack = {chargeRatio = 0},
-												entityInstance = v.Character,
-												validate = {
-													raycast = {
-														cameraPosition = {value = cameraPosition},
-														cursorDirection = {value = currentDirection}
-													},
-													targetPosition = {value = currentPosition},
-													selfPosition = {value = hitPosition}
-												}
-											}
-											-- One SwordHit event per hit, same as catvane.
-											fireSwordHit(payload)
-											if SendTwice.Enabled then
-												fireSwordHit(payload)
-											end
-											table.insert(ghostPending, tick() + math.max(0.3, lplr:GetNetworkPing() * 2 + 0.3))
-											dbg.sent += 1
-											dbg.locked += locked and 1 or 0
-											dbg.dist = math.max(dbg.dist, (sendPosition - actualRoot.Position).Magnitude)
-										end)
+									if AttackRemote and actualRoot and holdingSword and targetAlive and now >= nextAttack and not isFuryPotionInUse() then
+										-- One hit = one server sword cooldown (same window the other aura
+										-- modules use). Spread EventsPerHit attack events evenly across it,
+										-- so each hit sends exactly that many SwordHit events.
+										local hitWindow = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
+										local attackInterval = math.max(hitWindow / EventsPerHit.Value + (HitMargin.Value / 1000), 0.03)
+										-- Schedule from the planned time, not the late wake-up, so frame delay does not add up.
+										nextAttack = math.max(nextAttack, now - 0.006) + attackInterval + 0.0045
 										if not Swing.Enabled and not LegitAura.Enabled then
 											bedwars.SwordController:playSwordEffect(meta, false)
 											if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
@@ -25350,6 +25040,26 @@ run(function()
 												setthreadidentity(8)
 											end
 										end
+										local sent = pcall(function()
+											local currentPosition = actualRoot.Position
+											local currentDirection = CFrame.lookAt(selfpos, currentPosition).LookVector
+											-- Keep the local sword controller's attack timestamp in sync
+											-- with the remote request for faster client hit registration.
+											bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
+											AttackRemote:FireServer({
+												weapon = sword.tool,
+												chargedAttack = {chargeRatio = 0},
+												entityInstance = v.Character,
+												validate = {
+													raycast = {
+														cameraPosition = {value = selfpos},
+														cursorDirection = {value = currentDirection}
+													},
+													targetPosition = {value = currentPosition},
+													selfPosition = {value = selfpos}
+												}
+											})
+										end)
 										if sent then
 											store.attackReach = (delta.Magnitude * 100) // 1 / 100
 											store.attackReachUpdate = tick() + 1
@@ -25499,25 +25209,17 @@ run(function()
 		Suffix = 'ms',
 		Tooltip = 'ms added to each hit.\nNegative = faster, more rejected hits.\nPositive = slower, safer.'
 	})
+	EventsPerHit = Killaura:CreateSlider({
+		Name = 'SwordHit events per hit',
+		Min = 1,
+		Max = 6,
+		Default = 2,
+		Tooltip = 'SwordHit events sent for each hit\n(one sword cooldown, about 0.3s).'
+	})
 	UncapFPS = Killaura:CreateToggle({
 		Name = 'Uncap FPS',
 		Default = true,
 		Tooltip = 'Sets the FPS cap to 1000 while on.\nMore FPS = hits leave closer to on time.'
-	})
-	LegitPositions = Killaura:CreateToggle({
-		Name = 'Plain positions',
-		Default = false,
-		Tooltip = 'Sends the same positions the real game client sends (no lag claim).'
-	})
-	SendTwice = Killaura:CreateToggle({
-		Name = 'Send hit twice',
-		Default = false,
-		Tooltip = 'Sends the SwordHit event two times per hit. Catvane sends one.'
-	})
-	HitDebug = Killaura:CreateToggle({
-		Name = 'Hit debug',
-		Default = false,
-		Tooltip = 'Prints hit timing stats to the console every 2 seconds.'
 	})
 	MaxTargets = Killaura:CreateSlider({
 		Name = 'Max targets',
