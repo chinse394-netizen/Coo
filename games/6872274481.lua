@@ -25033,7 +25033,7 @@ run(function()
 				local lockSends = {}
 				local lockFrame = 0
 				local frameTime = 1 / 60
-				local dbg = {sent = 0, locked = 0, confirmed = 0, resets = 0, ghosts = 0, extra = 0, dist = 0}
+				local dbg = {sent = 0, locked = 0, confirmed = 0, resets = 0, ghosts = 0, extra = 0, dist = 0, ivMin = 9, ivMax = 0, late = 0, lastSend = 0}
 				local dbgClock = os.clock()
 				-- Hit position claim from catvane: target is lag compensated and our own
 				-- position is claimed from a short trail, so the server accepts the hit.
@@ -25226,8 +25226,9 @@ run(function()
 										ghostDelay = math.max(ghostDelay - 0.003, 0)
 									end
 									if HitDebug.Enabled and os.clock() - dbgClock >= 2 then
-										warn(string.format('[KillauraV2] sent %d (locked %d) confirmed %d resets %d ghosts %d lastExtra %d maxDist %.1f ping %.0fms fps %.0f ghostDelay %.3f lockSearch %s', dbg.sent, dbg.locked, dbg.confirmed, dbg.resets, dbg.ghosts, dbg.extra, dbg.dist, lplr:GetNetworkPing() * 1000, 1 / math.max(frameTime, 0.0001), ghostDelay, tostring(lockSearch)))
+										warn(string.format('[KillauraV2] sent %d (locked %d) confirmed %d resets %d ghosts %d lastExtra %d maxDist %.1f interval %.0f-%.0fms lateMax %.1fms ping %.0fms fps %.0f ghostDelay %.3f lockSearch %s', dbg.sent, dbg.locked, dbg.confirmed, dbg.resets, dbg.ghosts, dbg.extra, dbg.dist, dbg.ivMin * 1000, dbg.ivMax * 1000, dbg.late * 1000, lplr:GetNetworkPing() * 1000, 1 / math.max(frameTime, 0.0001), ghostDelay, tostring(lockSearch)))
 										dbg.sent, dbg.locked, dbg.confirmed, dbg.resets, dbg.ghosts, dbg.dist = 0, 0, 0, 0, 0, 0
+										dbg.ivMin, dbg.ivMax, dbg.late = 9, 0, 0
 										dbgClock = os.clock()
 									end
 									local hitDelay = math.max(spacing + ghostDelay + (HitMargin.Value / 1000), HitBudget)
@@ -25267,6 +25268,14 @@ run(function()
 										lastHit = now
 										if locked then
 											local sendNow = os.clock()
+											if dbg.lastSend > 0 and sendNow - dbg.lastSend < 1 then
+												dbg.ivMin = math.min(dbg.ivMin, sendNow - dbg.lastSend)
+												dbg.ivMax = math.max(dbg.ivMax, sendNow - dbg.lastSend)
+											end
+											dbg.lastSend = sendNow
+											if lockTarget > 0 and math.abs(sendNow - lockTarget) <= 0.05 then
+												dbg.late = math.max(dbg.late, sendNow - lockTarget)
+											end
 											if lockTarget == 0 or math.abs(sendNow - lockTarget) > 0.05 then
 												lockTarget = sendNow
 											elseif sendNow - lockTarget > 0.008 then
