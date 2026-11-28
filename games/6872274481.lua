@@ -24957,6 +24957,8 @@ run(function()
 				local nextAttack = 0
 				-- Server time we expect the last hit to land.
 				local predLast = 0
+				-- When the 2nd SwordHit event for the current hit goes out.
+				local secondAt = nil
 				-- Smoothed frame time and ping, used to send each hit early by the right amount.
 				local frameDt = 1 / 60
 				local pingAhead = 0.035
@@ -25049,6 +25051,12 @@ run(function()
 												})
 											end)
 										end
+										-- 2nd event lands one server tick after the 1st, so if the 1st arrives a hair early
+										-- (rejected by the 17-tick cooldown) the 2nd still counts. Same packet, no extra wait.
+										if secondAt and serverNow >= secondAt then
+											secondAt = nil
+											sendHit()
+										end
 										-- Plan from the later of: the server's last confirmed hit, or the hit we expect landed.
 										local lastHit = v.Character and tonumber(v.Character:GetAttribute('LastDamageTakenTime')) or 0
 										local base = math.max(lastHit, predLast)
@@ -25078,17 +25086,16 @@ run(function()
 													setthreadidentity(8)
 												end
 											end
-											-- Two SwordHit events at the same instant for each hit.
 											local sent = sendHit()
-											if sent then
-												sendHit()
-											end
+											-- Queue the 2nd event one server tick (1/60s) later, at least one of our frames.
+											secondAt = sent and serverNow + math.max(1 / 60, frameDt) or nil
 											if sent then
 												store.attackReach = (delta.Magnitude * 100) // 1 / 100
 												store.attackReachUpdate = tick() + 1
 											else
 												-- Failed remote: retry on the next loop.
 												predLast = 0
+												secondAt = nil
 											end
 										end
 									end
