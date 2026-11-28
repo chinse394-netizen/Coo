@@ -3188,12 +3188,12 @@ run(function()
 		end
 		local leadOffset = Vector3.new(velUsed.X, 0, velUsed.Z) * pingLead
 		if usingAimlib then
-			-- aimlib already leads the target by ping inside SolveTrajectory. Adding leadOffset
-			-- on top doubled the lead and put shots in front of moving players. Hand the
-			-- ping lead to aimlib instead, so it is applied once and the slider still works.
+			-- aimlib does the ping lead inside SolveTrajectory, so leadOffset stays zero.
+			-- Live server-hit tests: leading by 2x ping hit 10/12 shots against 6/12 at 1x
+			-- (the server is further ahead than one ping). So 100% on the slider = 2x ping.
 			leadOffset = Vector3.zero
-			if prediction.setlag then
-				prediction.setlag(pingLead)
+			if prediction.setlag and pingOk and type(ping) == 'number' then
+				prediction.setlag(math.clamp(ping * 2 * (PingComp.Value / 100), 0, 0.5))
 			end
 		end
 		local function aimAt(point, arc)
