@@ -24796,6 +24796,8 @@ run(function()
 	local runId = 0
 	local AttackRemote
 	local armWrist
+	-- Hit spacing per sword speed, from the catsix sword timing.
+	local SwordSpacing = {[0.21] = 0.229, [0.25] = 0.249, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63}
 
 	-- Returns the viewmodel wrist joint, or nil when it does not exist.
 	local function getWrist()
@@ -25015,15 +25017,24 @@ run(function()
 
 									local actualRoot = (v.Character and v.Character.PrimaryPart) or v.RootPart
 									local now = os.clock()
+									-- Wait out the last few ms exactly, so the hit leaves on time.
+									if nextAttack > now and nextAttack - now < 0.012 then
+										repeat until os.clock() >= nextAttack
+										now = os.clock()
+									end
 									local holdingSword = handItem and handItem.Value == sword.tool
 									local targetAlive = v.Character and v.Character.Parent and entitylib.isVulnerable(v)
 									if AttackRemote and actualRoot and holdingSword and targetAlive and now >= nextAttack and not isFuryPotionInUse() then
 										-- One hit = one server sword cooldown (same window the other aura
 										-- modules use). Spread EventsPerHit attack events evenly across it,
 										-- so each hit sends exactly that many SwordHit events.
-										local hitWindow = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
+										-- Hit spacing from the catsix killaura: 0.2925s for a stock 0.3s sword.
+										local swordSpeed = tonumber(meta.sword.attackSpeed) or 0.3
+										local hitWindow = swordSpeed == 0.3 and 0.2925 or SwordSpacing[swordSpeed] or (swordSpeed + 0.03)
 										local attackInterval = math.max(hitWindow / EventsPerHit.Value + (HitMargin.Value / 1000), 0.03)
-										nextAttack = now + attackInterval + 0.002
+										-- Schedule from the last deadline so frame delay does not stack up.
+										-- After a long gap, start from now.
+										nextAttack = (now - nextAttack > 0.05 and now or nextAttack) + attackInterval
 										if not Swing.Enabled and not LegitAura.Enabled then
 											bedwars.SwordController:playSwordEffect(meta, false)
 											if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
