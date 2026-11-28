@@ -24819,7 +24819,6 @@ run(function()
 	end
 	-- catvape's lowest hit spacing from the remote rate limit (its fallback is 1200 per minute).
 	local HitBudget = 0.2
-	local SWORDHIT_EVENTS = 2
 	-- Server tick lock from catvane (HitregTiming.Lock*). Hits are spaced 17 server ticks apart.
 	local SwordLock = {
 		Tick = 1 / 60,
@@ -25159,7 +25158,7 @@ run(function()
 										deadline = math.max(nextAttack, swingCooldown + hitDelay, lastHit + gapMin + (HitMargin.Value / 1000), now + gameCooldown)
 									end
 									-- Wait out the last few ms exactly, so the hit leaves on time.
-									if deadline > now and deadline - now < math.min(math.max(lockFrame, 0.005), 0.25) then
+									if AttackRemote and actualRoot and holdingSword and targetAlive and deadline > now and deadline - now < math.min(math.max(lockFrame, 0.005), 0.012) then
 										repeat until os.clock() >= deadline
 										now = os.clock()
 									end
@@ -25209,10 +25208,8 @@ run(function()
 													selfPosition = {value = selfpos}
 												}
 											}
-											-- Two SwordHit events per hit.
-											for _ = 1, SWORDHIT_EVENTS do
-												fireSwordHit(payload)
-											end
+											-- One SwordHit event per hit, same as catvane.
+											fireSwordHit(payload)
 										end)
 										if sent then
 											store.attackReach = (delta.Magnitude * 100) // 1 / 100
