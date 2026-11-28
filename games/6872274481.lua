@@ -25030,12 +25030,22 @@ run(function()
 				local lockSpace = SwordLock.Tick * 17 + SwordLock.Drift
 				local lockSends = {}
 				local lockFrame = 0
+				local frameTime = 1 / 60
+				local ghostPending, ghostDelay, ghostHold, ghostStep, ghostCount, ghostWindow = {}, 0, 0, 0, 0, 0
 				Killaura:Clean(runService.Heartbeat:Connect(function(delta)
 					lockFrame = delta
+					frameTime += (math.clamp(delta, 1 / 240, 0.1) - frameTime) * 0.1
 				end))
 				-- Reads when the server processed each hit and keeps our hits on its tick grid.
 				Killaura:Clean(vapeEvents.EntityDamageEvent.Event:Connect(function(damageTable)
-					if damageTable.fromEntity ~= lplr.Character or damageTable.damageType ~= 0 or not damageTable.entityInstance then
+					if damageTable.fromEntity ~= lplr.Character or damageTable.damageType ~= 0 then
+						return
+					end
+					-- A confirmed hit clears the oldest unconfirmed one.
+					if ghostPending[1] then
+						table.remove(ghostPending, 1)
+					end
+					if not damageTable.entityInstance then
 						return
 					end
 					local stamp = damageTable.entityInstance:GetAttribute('LastDamageTakenTime')
@@ -25130,7 +25140,25 @@ run(function()
 									local swordSpeed = tonumber(meta.sword.attackSpeed) or 0.3
 									local locked = swordSpeed == 0.3 and lplr:GetNetworkPing() < SwordLock.Ping
 									local spacing, _, gapMin, attackCooldown = SwordTiming.Calculate(swordSpeed, getFuryScale(), false, HitBudget)
-									local hitDelay = math.max(spacing + (HitMargin.Value / 1000), HitBudget)
+									-- Ghost hits: sends the server never confirmed make us slow down a little.
+									local ghosted = false
+									while ghostPending[1] and tick() > ghostPending[1] do
+										table.remove(ghostPending, 1)
+										ghosted = true
+									end
+									if ghosted then
+										ghostCount = (tick() < ghostWindow and ghostCount or 0) + 1
+										ghostWindow = tick() + 5
+										if ghostCount > 1 and tick() > ghostStep then
+											ghostStep = tick() + 1
+											ghostHold = tick() + 10
+											ghostDelay = math.min(ghostDelay + 0.003, 0.1)
+										end
+									elseif ghostDelay > 0 and tick() > ghostHold then
+										ghostHold = tick() + 10
+										ghostDelay = math.max(ghostDelay - 0.003, 0)
+									end
+									local hitDelay = math.max(spacing + ghostDelay + (HitMargin.Value / 1000), HitBudget)
 									local deadline
 									if locked then
 										-- Server tick lock: a hit the server never confirmed resets the lock.
@@ -25155,10 +25183,10 @@ run(function()
 									else
 										-- Plain catvane timing: spacing, minimum gap and the game's own sword cooldown.
 										local gameCooldown = math.max((bedwars.SwordController.lastAttack + attackCooldown) - workspace:GetServerTimeNow(), 0)
-										deadline = math.max(nextAttack, swingCooldown + hitDelay, lastHit + gapMin + (HitMargin.Value / 1000), now + gameCooldown)
+										deadline = math.max(nextAttack, swingCooldown + hitDelay, lastHit + gapMin + ghostDelay + (HitMargin.Value / 1000), now + gameCooldown)
 									end
 									-- Wait out the last few ms exactly, so the hit leaves on time.
-									if AttackRemote and actualRoot and holdingSword and targetAlive and deadline > now and deadline - now < math.min(math.max(lockFrame, 0.005), 0.012) then
+									if AttackRemote and actualRoot and holdingSword and targetAlive and deadline > now and deadline - now < math.min(locked and math.max(frameTime, lockFrame) or math.min(frameTime, lockFrame), 0.25) then
 										repeat until os.clock() >= deadline
 										now = os.clock()
 									end
@@ -25210,6 +25238,7 @@ run(function()
 											}
 											-- One SwordHit event per hit, same as catvane.
 											fireSwordHit(payload)
+											table.insert(ghostPending, tick() + math.max(0.3, lplr:GetNetworkPing() * 2 + 0.3))
 										end)
 										if sent then
 											store.attackReach = (delta.Magnitude * 100) // 1 / 100
