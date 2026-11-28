@@ -25260,6 +25260,9 @@ run(function()
 											local sendNow = os.clock()
 											if lockTarget == 0 or math.abs(sendNow - lockTarget) > 0.05 then
 												lockTarget = sendNow
+											elseif sendNow - lockTarget > 0.008 then
+												-- A frame dip made this hit late. Space the next one from the real send time so it is not early.
+												lockTarget = sendNow
 											end
 											lockTarget += lockSpace
 											lockSent = sendNow
