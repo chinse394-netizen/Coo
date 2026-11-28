@@ -24796,8 +24796,59 @@ run(function()
 	local runId = 0
 	local AttackRemote
 	local armWrist
-	-- Hit spacing per sword speed, from the catsix sword timing.
-	local SwordSpacing = {[0.21] = 0.229, [0.25] = 0.249, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63}
+	local AttackHandler
+	-- Sword timing from the catvape killaura (libraries/swordtiming.lua).
+	local SwordTiming = {
+		SafeSpacing = 0.296,
+		HighSpacing = 0.2925,
+		HitFloor = 0.285,
+		GapFloor = 0.2915,
+		CooldownCorrection = (0.017999999225139618 / 10) + 0.013412
+	}
+	local WeaponSpacing = {[0.21] = 0.229, [0.25] = 0.249, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63}
+	function SwordTiming.Calculate(speed, fury, high, budget)
+		local stock = speed == 0.3
+		local normal = high and SwordTiming.HighSpacing or SwordTiming.SafeSpacing
+		local spacing = stock and normal or WeaponSpacing[speed] or speed + 0.03
+		spacing = math.max(spacing * fury, budget)
+		local scale = spacing / (stock and normal or SwordTiming.SafeSpacing)
+		local gap = (scale < 1 and SwordTiming.GapFloor or SwordTiming.HitFloor) * scale
+		if stock and high then
+			gap = math.max(gap, SwordTiming.GapFloor * fury, budget)
+		end
+		return spacing, scale, gap, math.max(speed * fury - SwordTiming.CooldownCorrection, 0), stock
+	end
+	-- catvape's lowest hit spacing from the remote rate limit (its fallback is 1200 per minute).
+	local HitBudget = 60 / 1200
+
+	local function getFuryScale()
+		local character = lplr.Character
+		if character and character:GetAttribute('StatusEffect_fury_potion') then
+			local ok, scale = pcall(function()
+				return 1 - (bedwars.BlackMarketeerBalance.FURY_POTION_ATTACK_SPEED_MULTIPLIER - 1)
+			end)
+			return ok and scale or 1
+		end
+		return 1
+	end
+
+	-- Fires SwordHit the way catvape does: through the Client remote object's SendToServer,
+	-- with a per minute request counter (1200 is catvape's fallback limit).
+	local requestCount, requestReset = 0, 0
+	local function fireSwordHit(payload)
+		if os.clock() - requestReset >= 60 then
+			requestReset = os.clock()
+			requestCount = 0
+		end
+		if requestCount >= 1200 then
+			return
+		end
+		requestCount += 1
+		if AttackHandler and AttackHandler.SendToServer then
+			return AttackHandler:SendToServer(payload)
+		end
+		return AttackRemote:FireServer(payload)
+	end
 
 	-- Returns the viewmodel wrist joint, or nil when it does not exist.
 	local function getWrist()
@@ -24823,6 +24874,12 @@ run(function()
 		end)
 		if ok and remote then
 			AttackRemote = remote
+		end
+		local handlerOk, handler = pcall(function()
+			return bedwars.Client:Get(remotes.AttackEntity)
+		end)
+		if handlerOk and handler then
+			AttackHandler = handler
 		end
 	end
 
@@ -24958,6 +25015,7 @@ run(function()
 				end
 
 				local nextAttack = 0
+				local swingCooldown, lastHit = 0, 0
 				local lastTool
 				local lastErrorWarn = 0
 				repeat
@@ -25017,24 +25075,27 @@ run(function()
 
 									local actualRoot = (v.Character and v.Character.PrimaryPart) or v.RootPart
 									local now = os.clock()
-									-- Wait out the last few ms exactly, so the hit leaves on time.
-									if nextAttack > now and nextAttack - now < 0.012 then
-										repeat until os.clock() >= nextAttack
-										now = os.clock()
-									end
 									local holdingSword = handItem and handItem.Value == sword.tool
 									local targetAlive = v.Character and v.Character.Parent and entitylib.isVulnerable(v)
-									if AttackRemote and actualRoot and holdingSword and targetAlive and now >= nextAttack and not isFuryPotionInUse() then
-										-- One hit = one server sword cooldown (same window the other aura
-										-- modules use). Spread EventsPerHit attack events evenly across it,
-										-- so each hit sends exactly that many SwordHit events.
-										-- Hit spacing from the catsix killaura: 0.2925s for a stock 0.3s sword.
-										local swordSpeed = tonumber(meta.sword.attackSpeed) or 0.3
-										local hitWindow = swordSpeed == 0.3 and 0.2925 or SwordSpacing[swordSpeed] or (swordSpeed + 0.03)
-										local attackInterval = math.max(hitWindow / EventsPerHit.Value + (HitMargin.Value / 1000), 0.03)
-										-- Schedule from the last deadline so frame delay does not stack up.
-										-- After a long gap, start from now.
-										nextAttack = (now - nextAttack > 0.05 and now or nextAttack) + attackInterval
+									-- Hit timing from the catvape killaura: spacing, gap and the game's own sword cooldown.
+									local swordSpeed = tonumber(meta.sword.attackSpeed) or 0.3
+									local events = EventsPerHit.Value
+									local spacing, _, gapMin, attackCooldown = SwordTiming.Calculate(swordSpeed, getFuryScale(), true, HitBudget)
+									local hitDelay = math.max(spacing / events + (HitMargin.Value / 1000), HitBudget)
+									local deadline = math.max(nextAttack, swingCooldown + hitDelay)
+									if events == 1 then
+										local gameCooldown = math.max((bedwars.SwordController.lastAttack + attackCooldown) - workspace:GetServerTimeNow(), 0)
+										deadline = math.max(deadline, lastHit + gapMin + (HitMargin.Value / 1000), now + gameCooldown)
+									end
+									-- Wait out the last few ms exactly, so the hit leaves on time.
+									if deadline > now and deadline - now < 0.012 then
+										repeat until os.clock() >= deadline
+										now = os.clock()
+									end
+									if AttackRemote and actualRoot and holdingSword and targetAlive and now >= deadline and not isFuryPotionInUse() then
+										-- Schedule from the last deadline so frame delay does not stack up (catvape does the same).
+										swingCooldown = math.max(swingCooldown + hitDelay, now - 0.017)
+										lastHit = now
 										if not Swing.Enabled and not LegitAura.Enabled then
 											bedwars.SwordController:playSwordEffect(meta, false)
 											if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
@@ -25051,7 +25112,7 @@ run(function()
 											-- Keep the local sword controller's attack timestamp in sync
 											-- with the remote request for faster client hit registration.
 											bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
-											AttackRemote:FireServer({
+											fireSwordHit({
 												weapon = sword.tool,
 												chargedAttack = {chargeRatio = 0},
 												entityInstance = v.Character,
@@ -25218,7 +25279,7 @@ run(function()
 		Name = 'SwordHit events per hit',
 		Min = 1,
 		Max = 6,
-		Default = 2,
+		Default = 1,
 		Tooltip = 'SwordHit events sent for each hit\n(one sword cooldown, about 0.3s).'
 	})
 	UncapFPS = Killaura:CreateToggle({
