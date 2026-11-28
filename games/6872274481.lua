@@ -25274,16 +25274,6 @@ run(function()
 											-- Schedule from the last deadline so frame delay does not stack up.
 											swingCooldown = math.max(swingCooldown + hitDelay, now - 0.017)
 										end
-										if not Swing.Enabled and not LegitAura.Enabled then
-											bedwars.SwordController:playSwordEffect(meta, false)
-											if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
-												bedwars.ScytheController:playLocalAnimation()
-											end
-
-											if vape.ThreadFix then
-												setthreadidentity(8)
-											end
-										end
 										local sent = pcall(function()
 											local sendPosition = store.rootpart and store.rootpart.Position or selfpos
 											local reach = tonumber(meta.sword.attackRange) or 14.4
@@ -25314,6 +25304,16 @@ run(function()
 											dbg.locked += locked and 1 or 0
 											dbg.dist = math.max(dbg.dist, (sendPosition - actualRoot.Position).Magnitude)
 										end)
+										if not Swing.Enabled and not LegitAura.Enabled then
+											bedwars.SwordController:playSwordEffect(meta, false)
+											if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
+												bedwars.ScytheController:playLocalAnimation()
+											end
+
+											if vape.ThreadFix then
+												setthreadidentity(8)
+											end
+										end
 										if sent then
 											store.attackReach = (delta.Magnitude * 100) // 1 / 100
 											store.attackReachUpdate = tick() + 1
