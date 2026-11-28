@@ -24770,6 +24770,7 @@ run(function()
 	local UncapFPS
 	local HitDebug
 	local SendTwice
+	local LegitPositions
 	local oldFpsCap
 	local AngleSlider
 	local MaxTargets
@@ -25296,6 +25297,14 @@ run(function()
 											local sendPosition = store.rootpart and store.rootpart.Position or selfpos
 											local reach = tonumber(meta.sword.attackRange) or 14.4
 											local currentPosition, hitPosition, currentDirection = getClaim(actualRoot.Position, v.RootPart.AssemblyLinearVelocity, reach, sendPosition)
+											local cameraPosition = hitPosition
+											if LegitPositions.Enabled then
+												-- Same values the game's own SwordController sends.
+												currentPosition = v.Character:GetPivot().Position
+												hitPosition = lplr.Character and lplr.Character:GetPivot().Position or sendPosition
+												cameraPosition = gameCamera.CFrame.Position
+												currentDirection = CFrame.lookAt(cameraPosition, currentPosition).LookVector
+											end
 											-- Keep the local sword controller's attack timestamp in sync
 											-- with the remote request for faster client hit registration.
 											bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
@@ -25305,7 +25314,7 @@ run(function()
 												entityInstance = v.Character,
 												validate = {
 													raycast = {
-														cameraPosition = {value = hitPosition},
+														cameraPosition = {value = cameraPosition},
 														cursorDirection = {value = currentDirection}
 													},
 													targetPosition = {value = currentPosition},
@@ -25485,6 +25494,11 @@ run(function()
 		Name = 'Uncap FPS',
 		Default = true,
 		Tooltip = 'Sets the FPS cap to 1000 while on.\nMore FPS = hits leave closer to on time.'
+	})
+	LegitPositions = Killaura:CreateToggle({
+		Name = 'Plain positions',
+		Default = false,
+		Tooltip = 'Sends the same positions the real game client sends (no lag claim).'
 	})
 	SendTwice = Killaura:CreateToggle({
 		Name = 'Send hit twice',
