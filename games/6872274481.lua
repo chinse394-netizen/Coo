@@ -24767,8 +24767,6 @@ run(function()
 	local UpdateRate
 	local AttackRate
 	local HitGap
-	local BackupDelay
-	local SendAhead
 	local UncapFPS
 	local oldFpsCap
 	local AngleSlider
@@ -24957,9 +24955,15 @@ run(function()
 				end
 
 				local nextAttack = 0
-				-- Server time we expect the last hit to land, and when the backup packet goes out.
+				-- Server time we expect the last hit to land.
 				local predLast = 0
-				local backupAt = nil
+				-- Smoothed frame time and ping, used to send each hit early by the right amount.
+				local frameDt = 1 / 60
+				local pingAhead = 0.035
+				local lastPingRead = 0
+				local hbConn = runService.Heartbeat:Connect(function(dt)
+					frameDt = frameDt * 0.9 + math.min(dt, 0.1) * 0.1
+				end)
 				local lastTool
 				local lastErrorWarn = 0
 				repeat
@@ -25045,21 +25049,25 @@ run(function()
 												})
 											end)
 										end
-										-- Backup packet: lands about one server tick after the main one,
-										-- so a main packet that arrived a hair early still turns into a hit.
-										if backupAt and serverNow >= backupAt then
-											backupAt = nil
-											sendHit()
-										end
 										-- Plan from the later of: the server's last confirmed hit, or the hit we expect landed.
 										local lastHit = v.Character and tonumber(v.Character:GetAttribute('LastDamageTakenTime')) or 0
 										local base = math.max(lastHit, predLast)
 										local swordSpeed = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
 										local hitGap = (HitGap.Value / 1000) * (swordSpeed / 0.3)
-										local ahead = SendAhead.Value / 1000
+										-- Read ping twice a second: half the round trip is the time a packet takes to reach the server.
+										if now - lastPingRead > 0.5 then
+											lastPingRead = now
+											local okPing, pingMs = pcall(function()
+												return game:GetService('Stats').Network.ServerStatsItem['Data Ping']:GetValue()
+											end)
+											if okPing and type(pingMs) == 'number' and pingMs > 0 then
+												pingAhead = pingAhead * 0.7 + math.clamp(pingMs / 2000, 0, 0.25) * 0.3
+											end
+										end
+										-- Send early by one-way ping plus half a frame, so low FPS does not make hits late.
+										local ahead = pingAhead + frameDt / 2
 										if serverNow >= base + hitGap - ahead then
 											predLast = serverNow + ahead
-											backupAt = BackupDelay.Value > 0 and serverNow + BackupDelay.Value / 1000 or nil
 											if not Swing.Enabled and not LegitAura.Enabled then
 												bedwars.SwordController:playSwordEffect(meta, false)
 												if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
@@ -25070,14 +25078,17 @@ run(function()
 													setthreadidentity(8)
 												end
 											end
+											-- Two SwordHit events at the same instant for each hit.
 											local sent = sendHit()
+											if sent then
+												sendHit()
+											end
 											if sent then
 												store.attackReach = (delta.Magnitude * 100) // 1 / 100
 												store.attackReachUpdate = tick() + 1
 											else
 												-- Failed remote: retry on the next loop.
 												predLast = 0
-												backupAt = nil
 											end
 										end
 									end
@@ -25121,6 +25132,7 @@ run(function()
 
 					task.wait(1 / math.clamp(UpdateRate.Value * 4, 240, 1000))
 				until (not Killaura.Enabled) or runId ~= myRun
+				hbConn:Disconnect()
 			else
 				runId += 1
 				if oldFpsCap and setfpscap then
@@ -25215,28 +25227,12 @@ run(function()
 		Tooltip = 'Speed cap. Your sword cooldown sets the real max.'
 	})
 	HitGap = Killaura:CreateSlider({
-		Name = 'Hit gap (ms)',
+		Name = 'Delay between hits (ms)',
 		Min = 270,
 		Max = 320,
 		Default = 285,
 		Suffix = 'ms',
-		Tooltip = 'Time between hits for a 0.3s sword.\nServer floor is 283ms (17 ticks).'
-	})
-	BackupDelay = Killaura:CreateSlider({
-		Name = 'Backup packet (ms)',
-		Min = 0,
-		Max = 50,
-		Default = 20,
-		Suffix = 'ms',
-		Tooltip = 'Second packet this long after each hit,\nin case the first lands early. 0 = off.'
-	})
-	SendAhead = Killaura:CreateSlider({
-		Name = 'Send ahead (ms)',
-		Min = 0,
-		Max = 100,
-		Default = 35,
-		Suffix = 'ms',
-		Tooltip = 'Your one-way ping to the server.\nRaise it if hits come late, lower it if they get rejected.'
+		Tooltip = 'Time between hits for a 0.3s sword.\nServer floor is 283ms (17 ticks).\nPing and FPS are buffered for you.'
 	})
 	UncapFPS = Killaura:CreateToggle({
 		Name = 'Uncap FPS',
