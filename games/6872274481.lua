@@ -24819,6 +24819,7 @@ run(function()
 	end
 	-- catvape's lowest hit spacing from the remote rate limit (its fallback is 1200 per minute).
 	local HitBudget = 0.2
+	local SWORDHIT_EVENTS = 2
 	-- Server tick lock from catvane (HitregTiming.Lock*). Hits are spaced 17 server ticks apart.
 	local SwordLock = {
 		Tick = 1 / 60,
@@ -25195,7 +25196,7 @@ run(function()
 											-- Keep the local sword controller's attack timestamp in sync
 											-- with the remote request for faster client hit registration.
 											bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
-											fireSwordHit({
+											local payload = {
 												weapon = sword.tool,
 												chargedAttack = {chargeRatio = 0},
 												entityInstance = v.Character,
@@ -25207,7 +25208,11 @@ run(function()
 													targetPosition = {value = currentPosition},
 													selfPosition = {value = selfpos}
 												}
-											})
+											}
+											-- Two SwordHit events per hit.
+											for _ = 1, SWORDHIT_EVENTS do
+												fireSwordHit(payload)
+											end
 										end)
 										if sent then
 											store.attackReach = (delta.Magnitude * 100) // 1 / 100
