@@ -25017,21 +25017,13 @@ run(function()
 									local now = os.clock()
 									local holdingSword = handItem and handItem.Value == sword.tool
 									local targetAlive = v.Character and v.Character.Parent and entitylib.isVulnerable(v)
-									-- Wait out the last few ms exactly, so every event leaves on time.
-									if AttackRemote and actualRoot and holdingSword and targetAlive and nextAttack > now and nextAttack - now < 0.006 then
-										repeat until os.clock() >= nextAttack
-										now = os.clock()
-									end
 									if AttackRemote and actualRoot and holdingSword and targetAlive and now >= nextAttack and not isFuryPotionInUse() then
 										-- One hit = one server sword cooldown (same window the other aura
 										-- modules use). Spread EventsPerHit attack events evenly across it,
 										-- so each hit sends exactly that many SwordHit events.
-										-- Stock swords: 17 server ticks (0.2833s) between hits, the same spacing catvane locks to.
-										local swordSpeed = tonumber(meta.sword.attackSpeed) or 0
-										local hitWindow = swordSpeed == 0.3 and 17 / 60 or math.max(swordSpeed, 10 / 34)
+										local hitWindow = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
 										local attackInterval = math.max(hitWindow / EventsPerHit.Value + (HitMargin.Value / 1000), 0.03)
-										-- Schedule from the planned time, not the late wake-up, so frame delay does not add up.
-										nextAttack = math.max(nextAttack, now - 0.006) + attackInterval
+										nextAttack = now + attackInterval + 0.002
 										if not Swing.Enabled and not LegitAura.Enabled then
 											bedwars.SwordController:playSwordEffect(meta, false)
 											if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
@@ -25204,7 +25196,7 @@ run(function()
 		Tooltip = 'Speed cap. Your sword cooldown sets the real max.'
 	})
 	HitMargin = Killaura:CreateSlider({
-		Name = 'Hit margin (ms)',
+		Name = 'Hit margin',
 		Min = -30,
 		Max = 40,
 		Default = 0,
