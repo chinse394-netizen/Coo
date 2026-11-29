@@ -25868,3 +25868,1065 @@ run(function()
 		Default = true
 	})
 end)
+
+run(function()
+	local AutoWin
+	local UseModules
+	local DodgeArrows
+	local UseBow
+	local Bridge
+	local Clutch
+	local Loot
+	local RetreatHP
+	local Aggro
+	local PlayAgain
+	local ShowInfo
+
+	-- Modules AutoWin turns on while it runs, and turns back off when it stops
+	local SUPPORT_MODULES = {'Sprint', 'SilentAim', 'ArmorSwitch', 'AutoConsume', 'NoSlowdown'}
+	local BEDWARS_MODULES = {'AutoBuy', 'Breaker'}
+
+	local enabledByUs = {}
+	local profiles = {}
+	local projectiles = {}
+	local chestVisited = {}
+	local state = 'Idle'
+	local target
+	local lastSafe
+	local lastTargetPos
+	local lootUntil = 0
+	local busy = false
+	local shooting = false
+	local scaffoldUntil = 0
+	local scaffoldOurs = false
+	local pearlThrown = false
+	local lastHealth = 100
+	local nextActive = 0
+	local nextShot = 0
+	local nextStrafe = 0
+	local strafeSide = 1
+	local nextJump = 0
+	local dodgeUntil = 0
+	local dodgeDir = Vector3.zero
+	local nextScan = 0
+	local matchStart = 0
+	local infoGui
+	local infoLabel
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local projectileRemote
+	task.spawn(function()
+		pcall(function()
+			projectileRemote = bedwars.Client:Get(remotes.FireProjectile).instance
+		end)
+	end)
+
+	local function isSkywars()
+		return tostring(store.queueType):find('skywars') ~= nil
+	end
+
+	local function getModule(name)
+		return vape.Modules[name]
+	end
+
+	local function setModule(name, on)
+		local mod = getModule(name)
+		if mod and mod.Enabled ~= on then
+			pcall(function()
+				mod:Toggle()
+			end)
+			return true
+		end
+		return false
+	end
+
+	-- Turn on a helper module and remember that we did it
+	local function useModule(name)
+		local mod = getModule(name)
+		if mod and not mod.Enabled then
+			if setModule(name, true) then
+				enabledByUs[name] = true
+			end
+		end
+	end
+
+	local function releaseModules()
+		for name in enabledByUs do
+			setModule(name, false)
+		end
+		table.clear(enabledByUs)
+		if scaffoldOurs then
+			setModule('Scaffold', false)
+			scaffoldOurs = false
+		end
+	end
+
+	local function startModules()
+		if not UseModules.Enabled then
+			return
+		end
+		local ka = getModule('KillauraV2')
+		local oldKa = getModule('Killaura')
+		if not (ka and ka.Enabled) and not (oldKa and oldKa.Enabled) then
+			useModule(ka and 'KillauraV2' or 'Killaura')
+		end
+		for _, name in SUPPORT_MODULES do
+			useModule(name)
+		end
+		if not isSkywars() then
+			for _, name in BEDWARS_MODULES do
+				useModule(name)
+			end
+		end
+	end
+
+	-- Scaffold is only on while we need it, so we don't waste blocks
+	local function wantScaffold(seconds)
+		scaffoldUntil = math.max(scaffoldUntil, tick() + seconds)
+		local mod = getModule('Scaffold')
+		if mod and not mod.Enabled then
+			setModule('Scaffold', true)
+			scaffoldOurs = true
+		end
+	end
+
+	local function updateScaffold()
+		if scaffoldOurs and tick() > scaffoldUntil then
+			setModule('Scaffold', false)
+			scaffoldOurs = false
+		end
+	end
+
+	local function markActive()
+		local sent = pcall(function()
+			bedwars.Client:Get('AfkInfo'):SendToServer({afk = false})
+		end)
+		if not sent then
+			pcall(function()
+				replicatedStorage.rbxts_include.node_modules['@rbxts'].net.out._NetManaged.AfkInfo:FireServer({afk = false})
+			end)
+		end
+	end
+
+	local function joinQueue()
+		local s = bedwars.Store:getState()
+		if not s.Game.customMatch and s.Party.leader.userId == lplr.UserId and s.Party.queueState == 0 then
+			bedwars.QueueController:joinQueue(store.queueType)
+		end
+	end
+
+	local function refreshFilter()
+		local ignore = {gameCamera}
+		for _, plr in playersService:GetPlayers() do
+			if plr.Character then
+				table.insert(ignore, plr.Character)
+			end
+		end
+		for proj in projectiles do
+			table.insert(ignore, proj)
+		end
+		rayParams.FilterDescendantsInstances = ignore
+	end
+
+	local function groundAt(pos, depth)
+		return workspace:Raycast(pos, Vector3.new(0, -(depth or 9), 0), rayParams) ~= nil
+	end
+
+	local function lineSafe(fromPos, toPos)
+		local flat = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
+		local dist = flat.Magnitude
+		if dist < 0.1 then
+			return groundAt(fromPos)
+		end
+		local dir = flat.Unit
+		for step = 1.5, dist, 1.5 do
+			if not groundAt(fromPos + dir * step) then
+				return false
+			end
+		end
+		return groundAt(fromPos + dir * dist)
+	end
+
+	-- How many of the 4 sides around a spot drop into the void (0 = safe middle, 4 = on a pillar)
+	local function edgeExposure(pos)
+		local count = 0
+		for _, dir in {Vector3.xAxis, -Vector3.xAxis, Vector3.zAxis, -Vector3.zAxis} do
+			if not groundAt(pos + dir * 4, 20) then
+				count += 1
+			end
+		end
+		return count
+	end
+
+	local function countBlocks()
+		local total = 0
+		for _, item in store.inventory.inventory.items do
+			local meta = bedwars.ItemMeta[item.itemType]
+			if meta and meta.block then
+				total += item.amount or 0
+			end
+		end
+		return total
+	end
+
+	local function armorReduction(armor)
+		local total = 0
+		for _, item in (armor or {}) do
+			local meta = type(item) == 'table' and bedwars.ItemMeta[item.itemType]
+			if meta and meta.armor then
+				total += meta.armor.damageReductionMultiplier or 0
+			end
+		end
+		return math.clamp(total, 0, 0.85)
+	end
+
+	local function swordDamage(items)
+		local best = 10
+		for _, item in (items or {}) do
+			local meta = bedwars.ItemMeta[item.itemType]
+			if meta and meta.sword and (meta.sword.damage or 0) > best then
+				best = meta.sword.damage
+			end
+		end
+		return best
+	end
+
+	local function hasRanged(items)
+		local bow, arrows = false, false
+		for _, item in (items or {}) do
+			local meta = bedwars.ItemMeta[item.itemType]
+			if meta and meta.projectileSource and meta.projectileSource.ammoItemTypes and table.find(meta.projectileSource.ammoItemTypes, 'arrow') then
+				bow = true
+			end
+			if item.itemType == 'arrow' then
+				arrows = true
+			end
+		end
+		return bow and arrows
+	end
+
+	local function hasItem(items, name)
+		for _, item in (items or {}) do
+			if item.itemType == name then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function myEffectiveHealth()
+		local char = entitylib.character
+		return (char.Humanoid.Health) / (1 - armorReduction(store.inventory.inventory.armor))
+	end
+
+	-- Read every enemy: health, armor, sword, bow, blocks, how close to the void, who they're fighting
+	local function scanPlayers(root)
+		local myDamage = swordDamage(store.inventory.inventory.items)
+		local myEff = myEffectiveHealth()
+		local seen = {}
+
+		for _, ent in entitylib.List do
+			if ent.Player and ent.Targetable and ent.RootPart and ent.Health and ent.Health > 0 then
+				seen[ent.Player] = true
+				local inv = store.inventories[ent.Player] or {items = {}, armor = {}}
+				local p = profiles[ent.Player] or {lastHealth = ent.Health, archerAt = 0, hurtAt = 0}
+				profiles[ent.Player] = p
+
+				local pos = ent.RootPart.Position
+				local vel = ent.RootPart.AssemblyLinearVelocity
+				local toMe = root.Position - pos
+
+				if ent.Health < p.lastHealth then
+					p.hurtAt = tick()
+				end
+				p.lastHealth = ent.Health
+				p.ent = ent
+				p.pos = pos
+				p.vel = vel
+				p.dist = toMe.Magnitude
+				p.health = ent.Health
+				p.maxHealth = ent.MaxHealth or 100
+				p.armor = armorReduction(inv.armor)
+				p.sword = swordDamage(inv.items)
+				p.ranged = hasRanged(inv.items)
+				p.pearl = hasItem(inv.items, 'telepearl')
+				p.blocks = false
+				for _, item in inv.items do
+					local meta = bedwars.ItemMeta[item.itemType]
+					if meta and meta.block and (item.amount or 0) > 4 then
+						p.blocks = true
+						break
+					end
+				end
+				p.exposure = edgeExposure(pos)
+				p.overVoid = not groundAt(pos, 30)
+				p.rushing = toMe.Magnitude > 0 and vel:Dot(toMe.Unit) > 10
+				p.archer = tick() - p.archerAt < 8
+
+				-- Someone else is near them, so they're busy fighting (good time to third party)
+				p.fighting = false
+				for _, other in entitylib.List do
+					if other ~= ent and other.Player and other.RootPart and other.Player ~= lplr and (other.RootPart.Position - pos).Magnitude < 12 and other.Player:GetAttribute('Team') ~= ent.Player:GetAttribute('Team') then
+						p.fighting = true
+						break
+					end
+				end
+
+				local theirEff = p.health / (1 - p.armor)
+				local win = (myDamage / theirEff) / math.max(p.sword / math.max(myEff, 1), 0.01)
+				local bonus = 1
+				local weak = {}
+				if p.health / p.maxHealth < 0.5 then
+					bonus += 0.6
+					table.insert(weak, 'low hp')
+				end
+				if p.armor < 0.05 then
+					table.insert(weak, 'no armor')
+				end
+				if p.sword < myDamage then
+					table.insert(weak, 'weaker sword')
+				end
+				if p.exposure >= 2 or p.overVoid then
+					bonus += 0.3 * p.exposure
+					table.insert(weak, 'near void')
+				end
+				if p.fighting then
+					bonus += 0.5
+					table.insert(weak, 'busy fighting')
+				end
+				if tick() - p.hurtAt < 3 then
+					bonus += 0.3
+					table.insert(weak, 'just got hit')
+				end
+				if not p.pearl and not p.blocks then
+					bonus += 0.2
+					table.insert(weak, 'no clutch')
+				end
+				if not p.ranged then
+					table.insert(weak, 'no bow')
+				end
+
+				p.win = win
+				p.weak = weak
+				p.score = win * bonus / (1 + p.dist / 40)
+			end
+		end
+
+		for plr in profiles do
+			if not seen[plr] then
+				profiles[plr] = nil
+			end
+		end
+	end
+
+	local function pickTarget()
+		local best, bestScore = nil, 0
+		for _, p in profiles do
+			local score = p.score or 0
+			if p.ent == target then
+				-- Stick with our target unless someone is clearly better
+				score *= 1.3
+			end
+			if score > bestScore then
+				best, bestScore = p.ent, score
+			end
+		end
+		return best
+	end
+
+	local function nearestEnemyDist()
+		local best = math.huge
+		for _, p in profiles do
+			if p.dist and p.dist < best then
+				best = p.dist
+			end
+		end
+		return best
+	end
+
+	-- Watch arrows and other projectiles that aren't ours
+	local function watchProjectile(obj)
+		task.defer(function()
+			local shooter = obj.Parent and obj:GetAttribute('ProjectileShooter')
+			if shooter and shooter ~= lplr.UserId then
+				local pos = obj:IsA('Model') and obj:GetPivot().Position or obj.Position
+				projectiles[obj] = {last = pos, time = tick(), vel = Vector3.zero}
+				local plr = playersService:GetPlayerByUserId(shooter)
+				if plr and profiles[plr] then
+					profiles[plr].archerAt = tick()
+				end
+			end
+		end)
+	end
+
+	-- Predict where each projectile passes us and step out of its line
+	local function checkDodge(root)
+		local myPos = root.Position
+		local myVel = root.AssemblyLinearVelocity
+		for obj, data in projectiles do
+			if not obj.Parent then
+				projectiles[obj] = nil
+				continue
+			end
+			local pos = obj:IsA('Model') and obj:GetPivot().Position or obj.Position
+			local dt = tick() - data.time
+			if dt > 0 then
+				data.vel = (pos - data.last) / dt
+			end
+			data.last = pos
+			data.time = tick()
+
+			local vel = data.vel
+			local speed2 = vel:Dot(vel)
+			if speed2 > 900 then
+				local rel = myPos - pos
+				local t = math.clamp(rel:Dot(vel - myVel) / speed2, 0, 1.2)
+				local miss = (pos + vel * t) - (myPos + myVel * t)
+				if t < 0.9 and miss.Magnitude < 5 and rel:Dot(vel) > 0 then
+					local side = vel:Cross(Vector3.yAxis)
+					side = side.Magnitude > 0 and side.Unit or Vector3.xAxis
+					local flatMiss = Vector3.new(miss.X, 0, miss.Z)
+					if flatMiss.Magnitude > 0.1 and side:Dot(flatMiss) > 0 then
+						side = -side
+					end
+					if not lineSafe(myPos, myPos + side * 5) then
+						side = -side
+					end
+					if lineSafe(myPos, myPos + side * 5) then
+						dodgeDir = side
+						dodgeUntil = tick() + 0.35
+					end
+				end
+			end
+		end
+	end
+
+	local function stepTo(humanoid, root, pos)
+		humanoid:MoveTo(pos)
+	end
+
+	local function stopMoving()
+		if entitylib.isAlive then
+			entitylib.character.Humanoid:MoveTo(entitylib.character.RootPart.Position)
+		end
+	end
+
+	local function jump(humanoid)
+		if humanoid.FloorMaterial ~= Enum.Material.Air then
+			humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end
+
+	-- Walk toward a spot. Bridges with Scaffold over gaps, towers up with jumps. Returns false if it can't get there.
+	local function travelTo(humanoid, root, goal, stopDist)
+		local flat = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z)
+		local dist = flat.Magnitude
+		local up = goal.Y - root.Position.Y
+		if dist <= (stopDist or 2) and up < 2.5 then
+			stopMoving()
+			return true
+		end
+
+		local dir = dist > 0.1 and flat.Unit or Vector3.zero
+		local step = math.min(dist, 6)
+		local nextPos = root.Position + dir * step
+		local blocks = countBlocks()
+
+		if dist <= 0.1 or lineSafe(root.Position, nextPos) then
+			stepTo(humanoid, root, nextPos)
+		elseif Bridge.Enabled and blocks > 0 then
+			-- Bridge: short steps so Scaffold keeps up
+			wantScaffold(1.5)
+			stepTo(humanoid, root, root.Position + dir * math.min(step, 3))
+		else
+			stopMoving()
+			return false
+		end
+
+		-- Goal is higher: jump, and tower with Scaffold if we're right under it
+		if up > 2.5 and humanoid.FloorMaterial ~= Enum.Material.Air then
+			if dist < 4 and Bridge.Enabled and blocks > 0 then
+				wantScaffold(1)
+			end
+			jump(humanoid)
+		end
+		return true
+	end
+
+	local function getBestBow()
+		local best, bestDamage = nil, -1
+		for _, item in store.inventory.inventory.items do
+			local meta = bedwars.ItemMeta[item.itemType]
+			local src = meta and meta.projectileSource
+			if src and src.ammoItemTypes and table.find(src.ammoItemTypes, 'arrow') then
+				local projType = type(src.projectileType) == 'function' and src.projectileType('arrow') or src.projectileType
+				local projMeta = projType and bedwars.ProjectileMeta[projType]
+				local damage = projMeta and projMeta.combat and projMeta.combat.damage or 0
+				if damage > bestDamage then
+					best, bestDamage = {item = item, proj = projType, meta = projMeta}, damage
+				end
+			end
+		end
+		return best
+	end
+
+	-- Shoot one arrow at the target with our own trajectory solve, then go back to the sword
+	local function shoot(ent)
+		local bow = getBestBow()
+		if not bow or not bow.meta or not getItem('arrow') or not projectileRemote then
+			return
+		end
+		shooting = true
+		task.spawn(function()
+			pcall(function()
+				local root = entitylib.character.RootPart
+				local isCrossbow = bow.item.itemType:find('crossbow') ~= nil
+				switchItem(bow.item.tool, 0)
+				task.wait(isCrossbow and 0.1 or 0.25)
+				if not entitylib.isAlive or not ent.RootPart or not ent.RootPart.Parent then
+					return
+				end
+				local origin = root.Position + Vector3.new(0, 1.5, 0)
+				local speed = bow.meta.launchVelocity or 100
+				local gravity = bow.meta.gravitationalAcceleration or 196.2
+				local aim = prediction.SolveTrajectory(origin, speed, gravity, ent.RootPart.Position, ent.RootPart.AssemblyLinearVelocity, workspace.Gravity, ent.HipHeight or 2, ent.Jumping and 42.6 or nil, rayParams)
+				if aim then
+					local velocity = CFrame.lookAt(origin, aim).LookVector * speed
+					pcall(function()
+						bedwars.ProjectileController:createLocalProjectile(bow.meta, bow.proj, bow.proj, origin, nil, velocity, {drawDurationSeconds = 1})
+					end)
+					projectileRemote:InvokeServer(bow.item.tool, bow.proj, bow.proj, origin, root.Position, velocity, httpService:GenerateGUID(true), {drawDurationSeconds = 1, shotId = httpService:GenerateGUID(false)}, workspace:GetServerTimeNow() - 0.045)
+				end
+				nextShot = tick() + (isCrossbow and 1.4 or 1.1)
+			end)
+			local sword = getSword()
+			if sword and entitylib.isAlive then
+				switchItem(sword.tool, 0)
+			end
+			shooting = false
+		end)
+	end
+
+	local function throwPearl(root, spot)
+		local pearl = getItem('telepearl')
+		if not pearl or not projectileRemote or not spot then
+			return false
+		end
+		local meta = bedwars.ProjectileMeta.telepearl
+		local pos = root.Position
+		local calc = prediction.SolveTrajectory(pos, meta.launchVelocity, meta.gravitationalAcceleration, spot, Vector3.zero, workspace.Gravity, 0, 0)
+		if not calc then
+			return false
+		end
+		switchItem(pearl.tool, 0)
+		local dir = CFrame.lookAt(pos, calc).LookVector * meta.launchVelocity
+		pcall(function()
+			bedwars.ProjectileController:createLocalProjectile(meta, 'telepearl', 'telepearl', pos, nil, dir, {drawDurationSeconds = 1})
+		end)
+		task.spawn(function()
+			projectileRemote:InvokeServer(pearl.tool, 'telepearl', 'telepearl', pos, pos, dir, httpService:GenerateGUID(true), {drawDurationSeconds = 1, shotId = httpService:GenerateGUID(false)}, workspace:GetServerTimeNow() - 0.045)
+		end)
+		local sword = getSword()
+		if sword then
+			task.delay(0.1, switchItem, sword.tool, 0)
+		end
+		return true
+	end
+
+	-- Falling with nothing under us: walk back with Scaffold on, pearl if that's not enough
+	local function handleClutch(humanoid, root)
+		local falling = humanoid.FloorMaterial == Enum.Material.Air and root.AssemblyLinearVelocity.Y < -25
+		if not falling or groundAt(root.Position, 25) then
+			if humanoid.FloorMaterial ~= Enum.Material.Air then
+				pearlThrown = false
+			end
+			return false
+		end
+
+		state = 'Clutch'
+		if countBlocks() > 0 then
+			wantScaffold(1.5)
+		end
+		if lastSafe then
+			stepTo(humanoid, root, lastSafe)
+		end
+
+		local dropped = lastSafe and (lastSafe.Y - root.Position.Y) or 0
+		if not pearlThrown and (dropped > 10 or root.AssemblyLinearVelocity.Y < -70) then
+			local spot = getNearGround(20) or lastSafe
+			if throwPearl(root, spot) then
+				pearlThrown = true
+			end
+		end
+		return true
+	end
+
+	local function findChest(chests, root)
+		local best, bestDist = nil, 70
+		for _, chestPart in chests do
+			if chestPart.Parent and (chestVisited[chestPart] or 0) < tick() then
+				local dist = (chestPart.Position - root.Position).Magnitude
+				if dist < bestDist and math.abs(chestPart.Position.Y - root.Position.Y) < 8 then
+					if lineSafe(root.Position, chestPart.Position) or (Bridge.Enabled and countBlocks() >= dist / 3) then
+						best, bestDist = chestPart, dist
+					end
+				end
+			end
+		end
+		return best
+	end
+
+	-- Walk up to a chest, open it with its prompt, take everything
+	local function lootChest(chestPart, humanoid, root)
+		busy = true
+		chestVisited[chestPart] = tick() + 45
+		local started = tick()
+		repeat
+			if (chestPart.Position - root.Position).Magnitude <= 5 then
+				break
+			end
+			if not travelTo(humanoid, root, chestPart.Position, 3.5) then
+				break
+			end
+			task.wait(0.1)
+		until not AutoWin.Enabled or not entitylib.isAlive or tick() - started > 10 or nearestEnemyDist() < 14
+		stopMoving()
+
+		if AutoWin.Enabled and entitylib.isAlive and (chestPart.Position - root.Position).Magnitude <= 7 then
+			local prompt = chestPart:FindFirstChildWhichIsA('ProximityPrompt', true)
+			if prompt then
+				if fireproximityprompt then
+					pcall(fireproximityprompt, prompt)
+				else
+					pcall(function()
+						prompt:InputHoldBegin()
+						task.wait()
+						prompt:InputHoldEnd()
+					end)
+				end
+			end
+			task.wait(0.35)
+			local folder = chestPart:FindFirstChild('ChestFolderValue')
+			local chest = folder and folder.Value
+			if chest then
+				for _, item in chest:GetChildren() do
+					if item:IsA('Accessory') then
+						pcall(function()
+							bedwars.Client:GetNamespace('Inventory'):Get('ChestGetItem'):CallServer(chest, item)
+						end)
+						task.wait(0.12)
+					end
+				end
+			end
+			pcall(function()
+				if bedwars.AppController:isAppOpen('ChestApp') then
+					bedwars.AppController:closeApp('ChestApp')
+				end
+			end)
+			pcall(function()
+				bedwars.Client:GetNamespace('Inventory'):Get('SetObservedChest'):SendToServer(nil)
+			end)
+		end
+		busy = false
+	end
+
+	local function findEnemyBed(root)
+		local myTeam = lplr:GetAttribute('Team')
+		local best, bestDist = nil, math.huge
+		for _, bed in collectionService:GetTagged('bed') do
+			if bed.Parent and not bed:GetAttribute('Team'..(myTeam or 0)..'NoBreak') then
+				local part = bed:IsA('BasePart') and bed or bed:FindFirstChildWhichIsA('BasePart', true)
+				if part then
+					local dist = (part.Position - root.Position).Magnitude
+					if dist < bestDist then
+						best, bestDist = part, dist
+					end
+				end
+			end
+		end
+		return best
+	end
+
+	-- Fight up close: chase, circle strafe, keep off the edge, jump reset when hit
+	local function melee(humanoid, root, p)
+		local tpos = p.pos + p.vel * 0.25
+		local toT = Vector3.new(tpos.X - root.Position.X, 0, tpos.Z - root.Position.Z)
+		local dist = toT.Magnitude
+
+		if dist > 5 then
+			local goal = tpos
+			-- Zig-zag on the way in if they have a bow, so their shots miss
+			if p.ranged and p.archer and dist > 12 then
+				if tick() >= nextStrafe then
+					strafeSide = -strafeSide
+					nextStrafe = tick() + 0.4 + math.random() * 0.3
+				end
+				local zig = toT.Unit:Cross(Vector3.yAxis) * strafeSide * 4
+				if lineSafe(root.Position, root.Position + toT.Unit * 4 + zig) then
+					goal = root.Position + toT.Unit * 6 + zig
+				end
+			end
+			if not travelTo(humanoid, root, goal, 3) and UseBow.Enabled and not shooting and tick() >= nextShot then
+				shoot(p.ent)
+			end
+			return
+		end
+
+		if tick() >= nextStrafe then
+			strafeSide = -strafeSide
+			nextStrafe = tick() + 0.5 + math.random() * 0.4
+		end
+		local forward = dist > 0.1 and toT.Unit or Vector3.zero
+		local side = forward:Cross(Vector3.yAxis) * strafeSide
+		local spot = root.Position + forward * math.max(dist - 2.5, 0) + side * 2.5
+
+		-- Don't strafe off our own edge; if we're closer to the void than them, circle the other way
+		if not lineSafe(root.Position, spot) then
+			strafeSide = -strafeSide
+			spot = root.Position + forward * math.max(dist - 2.5, 0) - side * 2.5
+			if not lineSafe(root.Position, spot) then
+				spot = root.Position + forward * math.max(dist - 3, 0)
+				if not lineSafe(root.Position, spot) then
+					spot = lastSafe or root.Position
+				end
+			end
+		end
+		stepTo(humanoid, root, spot)
+	end
+
+	-- Low and losing: run away from them, shoot if we can
+	local function retreat(humanoid, root, p)
+		local away = Vector3.new(root.Position.X - p.pos.X, 0, root.Position.Z - p.pos.Z)
+		away = away.Magnitude > 0.1 and away.Unit or Vector3.xAxis
+		local bestDir
+		for i = 0, 7 do
+			local angle = (i % 2 == 0 and 1 or -1) * math.ceil(i / 2) * math.rad(30)
+			local dir = CFrame.Angles(0, angle, 0):VectorToWorldSpace(away)
+			if lineSafe(root.Position, root.Position + dir * 8) then
+				bestDir = dir
+				break
+			end
+		end
+		if bestDir then
+			stepTo(humanoid, root, root.Position + bestDir * 6)
+		elseif lastSafe then
+			stepTo(humanoid, root, lastSafe)
+		end
+		if UseBow.Enabled and not shooting and tick() >= nextShot and p.dist > 12 then
+			shoot(p.ent)
+		end
+	end
+
+	local function updateInfo()
+		if not infoLabel then
+			return
+		end
+		infoGui.Enabled = ShowInfo.Enabled and AutoWin.Enabled
+		local text = 'AutoWin: '..state
+		local p = target and target.Player and profiles[target.Player]
+		if p then
+			text = text..'\nTarget: '..target.Player.Name..' ('..math.floor(p.health)..' hp, '..math.floor(p.dist)..' studs)'
+			text = text..'\nWin chance: '..string.format('%.1fx', p.win or 0)
+			if #p.weak > 0 then
+				text = text..'\nWeak: '..table.concat(p.weak, ', ')
+			end
+		end
+		infoLabel.Text = text
+	end
+
+	local function makeInfo()
+		infoGui = Instance.new('ScreenGui')
+		infoGui.Name = 'AutoWinInfo'
+		infoGui.ResetOnSpawn = false
+		infoLabel = Instance.new('TextLabel')
+		infoLabel.Size = UDim2.fromOffset(320, 80)
+		infoLabel.Position = UDim2.new(0, 10, 0.5, 0)
+		infoLabel.BackgroundTransparency = 0.5
+		infoLabel.BackgroundColor3 = Color3.new(0, 0, 0)
+		infoLabel.TextColor3 = Color3.new(1, 1, 1)
+		infoLabel.TextXAlignment = Enum.TextXAlignment.Left
+		infoLabel.TextYAlignment = Enum.TextYAlignment.Top
+		infoLabel.Font = Enum.Font.GothamMedium
+		infoLabel.TextSize = 13
+		infoLabel.Text = ''
+		infoLabel.Parent = infoGui
+		local ok = pcall(function()
+			infoGui.Parent = gethui and gethui() or coreGui
+		end)
+		if not ok then
+			infoGui.Parent = lplr:WaitForChild('PlayerGui')
+		end
+	end
+
+	local function think(chests)
+		local char = entitylib.character
+		local humanoid = char.Humanoid
+		local root = char.RootPart
+		local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
+		refreshFilter()
+		updateScaffold()
+
+		if grounded and groundAt(root.Position) then
+			lastSafe = root.Position
+		end
+
+		-- Jump reset: jump right as we take a hit to take less knockback
+		if humanoid.Health < lastHealth - 1 and grounded and edgeExposure(root.Position) < 3 then
+			jump(humanoid)
+		end
+		lastHealth = humanoid.Health
+
+		if tick() >= nextScan then
+			nextScan = tick() + 0.25
+			scanPlayers(root)
+			local newTarget = pickTarget()
+			if newTarget ~= target then
+				-- Old target died: go grab their drops
+				if target and target.Player and not profiles[target.Player] and lastTargetPos then
+					lootUntil = tick() + 4
+				end
+				target = newTarget
+			end
+		end
+		local p = target and target.Player and profiles[target.Player]
+		if p then
+			lastTargetPos = p.pos
+		end
+
+		-- 1. Clutch
+		if Clutch.Enabled and handleClutch(humanoid, root) then
+			return
+		end
+
+		-- 2. Dodge
+		if DodgeArrows.Enabled then
+			checkDodge(root)
+			if tick() < dodgeUntil then
+				state = 'Dodge'
+				stepTo(humanoid, root, root.Position + dodgeDir * 5)
+				return
+			end
+		end
+
+		if busy then
+			return
+		end
+
+		local myHP = humanoid.Health / math.max(humanoid.MaxHealth, 1)
+		local engageRange = Aggro.Value
+
+		-- 3. Retreat
+		if p and p.dist < 20 and myHP * 100 < RetreatHP.Value and (p.win or 0) < 1.2 and p.health > 25 then
+			state = 'Retreat'
+			retreat(humanoid, root, p)
+			return
+		end
+
+		-- 4. Ranged: knock them off bridges or hit them when we can't reach
+		if p and UseBow.Enabled and not shooting and tick() >= nextShot and p.dist > 16 and p.dist < 90 then
+			local los = workspace:Raycast(root.Position + Vector3.new(0, 1.5, 0), p.pos - root.Position, rayParams) == nil
+			if los and (p.overVoid or p.exposure >= 2 or p.dist > engageRange or not lineSafe(root.Position, p.pos)) then
+				state = 'Ranged'
+				shoot(p.ent)
+			end
+		end
+
+		-- 5. Grab drops after a kill
+		if tick() < lootUntil and lastTargetPos and (not p or p.dist > 15) then
+			state = 'Drops'
+			if not travelTo(humanoid, root, lastTargetPos, 1.5) then
+				lootUntil = 0
+			end
+			return
+		end
+
+		-- 6. Melee / chase
+		if p and p.dist < engageRange then
+			state = 'Fight'
+			melee(humanoid, root, p)
+			return
+		end
+
+		-- 7. Loot chests (Skywars), skip it if someone is close
+		if Loot.Enabled and isSkywars() and nearestEnemyDist() > 22 then
+			local chestPart = findChest(chests, root)
+			if chestPart then
+				state = 'Loot'
+				task.spawn(lootChest, chestPart, humanoid, root)
+				return
+			end
+		end
+
+		-- 8. Bedwars: break beds once we've had time to buy
+		if not isSkywars() and tick() - matchStart > 25 then
+			local bed = findEnemyBed(root)
+			if bed and (not p or p.dist > 30) then
+				state = 'Bed'
+				travelTo(humanoid, root, bed.Position, 3)
+				return
+			end
+		end
+
+		-- 9. Hunt: go toward the best target even if far
+		if p then
+			state = 'Hunt'
+			if not travelTo(humanoid, root, p.pos, 4) and UseBow.Enabled and not shooting and tick() >= nextShot then
+				shoot(p.ent)
+			end
+			return
+		end
+
+		state = 'Idle'
+		stopMoving()
+	end
+
+	AutoWin = vape.Categories.Utility:CreateModule({
+		Name = 'AutoWin',
+		Function = function(callback)
+			if callback then
+				local chests = collection('chest', AutoWin)
+				table.clear(chestVisited)
+				table.clear(profiles)
+				table.clear(projectiles)
+				target, lastSafe, busy, shooting = nil, nil, false, false
+				matchStart = store.matchState == 1 and tick() - 30 or tick()
+				nextActive = 0
+				if not infoGui then
+					makeInfo()
+				end
+
+				startModules()
+
+				pcall(function()
+					for _, conn in getconnections(lplr.Idled) do
+						conn:Disable()
+					end
+				end)
+				AutoWin:Clean(lplr.Idled:Connect(function()
+					pcall(function()
+						local virtualUser = game:GetService('VirtualUser')
+						virtualUser:CaptureController()
+						virtualUser:ClickButton2(Vector2.zero)
+					end)
+				end))
+
+				AutoWin:Clean(workspace.DescendantAdded:Connect(function(obj)
+					if obj:IsA('Model') or obj:IsA('BasePart') then
+						watchProjectile(obj)
+					end
+				end))
+
+				AutoWin:Clean(lplr.CharacterAdded:Connect(function()
+					target, lastSafe, busy, shooting = nil, nil, false, false
+					pearlThrown = false
+					lastHealth = 100
+				end))
+
+				AutoWin:Clean(vapeEvents.MatchEndEvent.Event:Connect(function()
+					stopMoving()
+					if PlayAgain.Enabled then
+						task.delay(3, joinQueue)
+					end
+				end))
+
+				AutoWin:Clean(vapeEvents.EntityDeathEvent.Event:Connect(function(deathTable)
+					if PlayAgain.Enabled and deathTable.finalKill and deathTable.entityInstance == lplr.Character and store.matchState ~= 2 then
+						task.delay(2, joinQueue)
+					end
+				end))
+
+				if PlayAgain.Enabled and store.matchState == 2 then
+					task.delay(1, joinQueue)
+				end
+
+				local wasRunning = store.matchState == 1
+				repeat
+					if store.matchState == 1 and not wasRunning then
+						matchStart = tick()
+						table.clear(chestVisited)
+					end
+					wasRunning = store.matchState == 1
+
+					if entitylib.isAlive and tick() >= nextActive then
+						nextActive = tick() + 15
+						markActive()
+					end
+
+					if entitylib.isAlive and store.matchState == 1 then
+						local ok, err = pcall(think, chests)
+						if not ok then
+							warn('[AutoWin] '..tostring(err))
+						end
+					end
+					updateInfo()
+					task.wait(0.05)
+				until not AutoWin.Enabled
+
+				stopMoving()
+				releaseModules()
+				updateInfo()
+			else
+				stopMoving()
+				releaseModules()
+				if infoGui then
+					infoGui.Enabled = false
+				end
+			end
+		end,
+		Tooltip = 'Plays the match for you: scans every player for weak spots, loots, fights, shoots, dodges arrows, bridges, clutches and plays again.'
+	})
+	UseModules = AutoWin:CreateToggle({
+		Name = 'Use other modules',
+		Default = true,
+		Tooltip = 'Turns on KillauraV2, SilentAim, Sprint, ArmorSwitch, AutoConsume, NoSlowdown (and AutoBuy + Breaker in Bedwars) while it runs.'
+	})
+	Aggro = AutoWin:CreateSlider({
+		Name = 'Fight range',
+		Min = 10,
+		Max = 60,
+		Default = 30,
+		Suffix = function(val)
+			return val == 1 and 'stud' or 'studs'
+		end
+	})
+	RetreatHP = AutoWin:CreateSlider({
+		Name = 'Retreat at HP',
+		Min = 0,
+		Max = 80,
+		Default = 30,
+		Suffix = '%'
+	})
+	DodgeArrows = AutoWin:CreateToggle({
+		Name = 'Dodge arrows',
+		Default = true
+	})
+	UseBow = AutoWin:CreateToggle({
+		Name = 'Use bow',
+		Default = true
+	})
+	Bridge = AutoWin:CreateToggle({
+		Name = 'Bridge',
+		Default = true,
+		Tooltip = 'Uses Scaffold to cross gaps and tower up.'
+	})
+	Clutch = AutoWin:CreateToggle({
+		Name = 'Clutch',
+		Default = true,
+		Tooltip = 'Saves you from the void with blocks, then a telepearl.'
+	})
+	Loot = AutoWin:CreateToggle({
+		Name = 'Loot chests (Skywars)',
+		Default = true
+	})
+	PlayAgain = AutoWin:CreateToggle({
+		Name = 'Play again',
+		Default = true
+	})
+	ShowInfo = AutoWin:CreateToggle({
+		Name = 'Show info',
+		Default = true,
+		Tooltip = 'Shows what the bot is doing and its target\'s weak spots.'
+	})
+end)
