@@ -3338,6 +3338,8 @@ run(function()
 		end,
 		Tooltip = 'hooks the projectile remote n sends diff args so it hits em where u aim on ur screen'
 	})
+	-- AutoShoot asks this for the direction of its shots while SilentAim is on.
+	SilentAim.SolveShot = solveSilent
 
 	Targets = SilentAim:CreateTargets({
 		Players = true,
@@ -8633,42 +8635,88 @@ run(function()
 		return store.inventory.hotbarSlot == slot
 	end
 
-	-- Fires the bow straight through the game's projectile remote, aimed at the target.
-	-- This is the same way the other modules in this file shoot, and it does not need the
-	-- executor's mouse1click / mouse1press (which is missing or inert on some executors,
-	-- and made the old version equip the bow and then do nothing).
+	local lastNotify = 0
+	local function reportFail(reason)
+		if tick() - lastNotify < 3 then return end
+		lastNotify = tick()
+		notif('AutoShoot', 'Shot not sent: ' .. reason, 4, 'warning')
+	end
+
+	local function getProjectileRemote()
+		if projectileRemote then return projectileRemote end
+		local ok, remote = pcall(function()
+			return bedwars.Client:Get(remotes.FireProjectile).instance
+		end)
+		if not (ok and remote) then
+			-- remotes.FireProjectile is read out of the game's code and can come back empty.
+			-- The remote's own name is fixed (profiles/packages.json), so fall back to it.
+			ok, remote = pcall(function()
+				return bedwars.Client:Get('ProjectileFire').instance
+			end)
+		end
+		if ok and remote then
+			projectileRemote = remote
+		end
+		return projectileRemote
+	end
+
+	-- Fires the bow straight through the game's projectile remote. This needs no mouse
+	-- input: the old version used the executor's mouse1click, which is missing or inert on
+	-- some executors, so it equipped the bow and then did nothing.
+	-- Direction: SilentAim's own solver while SilentAim is enabled, otherwise a trajectory
+	-- solve aimed at the target.
+	-- Returns: sent (the remote call went out), note (why something is off, if anything).
 	local function shootAtTarget(bow, target)
 		local root = entitylib.isAlive and entitylib.character.RootPart
 		local targetRoot = target and target.RootPart
-		if not root or not targetRoot or not targetRoot.Parent or not bow.meta then
-			return false
+		if not root or not targetRoot or not targetRoot.Parent then
+			return false, 'the target is gone'
 		end
-		if not projectileRemote then
-			local ok, remote = pcall(function()
-				return bedwars.Client:Get(remotes.FireProjectile).instance
-			end)
-			if not ok or not remote then
-				return false
-			end
-			projectileRemote = remote
+		if not bow.meta or not bow.proj then
+			return false, 'no projectile data for ' .. tostring(bow.itemType)
+		end
+		local remote = getProjectileRemote()
+		if not remote then
+			return false, 'projectile remote not found'
 		end
 
-		rayCheck.FilterDescendantsInstances = {workspace:FindFirstChild('Map')}
 		local origin = root.Position + Vector3.new(0, 1.5, 0)
 		local speed = bow.meta.launchVelocity or 100
 		local gravity = bow.meta.gravitationalAcceleration or 196.2
-		local aim = prediction.SolveTrajectory(origin, speed, gravity, targetRoot.Position, targetRoot.AssemblyLinearVelocity, workspace.Gravity, target.HipHeight or 2, target.Jumping and 42.6 or nil, rayCheck)
-		if not aim then
-			return false
+		local velocity
+
+		local silentAim = vape.Modules and vape.Modules.SilentAim
+		if silentAim and silentAim.Enabled and silentAim.SolveShot then
+			local rough = (targetRoot.Position - origin).Unit * speed
+			local solved, result = pcall(silentAim.SolveShot, table.pack(bow.tool, bow.proj, bow.proj, origin, root.Position, rough))
+			if solved and typeof(result) == 'Vector3' then
+				velocity = result
+			end
 		end
 
-		local velocity = CFrame.lookAt(origin, aim).LookVector * speed
+		if not velocity then
+			-- SilentAim is off, or it has nothing inside its FOV: aim at our own target.
+			rayCheck.FilterDescendantsInstances = {workspace:FindFirstChild('Map')}
+			local aim = prediction.SolveTrajectory(origin, speed, gravity, targetRoot.Position, targetRoot.AssemblyLinearVelocity, workspace.Gravity, target.HipHeight or 2, target.Jumping and 42.6 or nil, rayCheck)
+			if not aim then
+				return false, 'could not solve an aim at the target'
+			end
+			velocity = CFrame.lookAt(origin, aim).LookVector * speed
+		end
+
 		pcall(function()
 			bedwars.ProjectileController:createLocalProjectile(bow.meta, bow.proj, bow.proj, origin, nil, velocity, {drawDurationSeconds = 1})
 		end)
-		return (pcall(function()
-			projectileRemote:InvokeServer(bow.tool, bow.proj, bow.proj, origin, root.Position, velocity, httpService:GenerateGUID(true), {drawDurationSeconds = 1, shotId = httpService:GenerateGUID(false)}, workspace:GetServerTimeNow() - 0.045)
-		end))
+		local ok, accepted = pcall(function()
+			return remote:InvokeServer(bow.tool, bow.proj, bow.proj, origin, root.Position, velocity, httpService:GenerateGUID(true), {drawDurationSeconds = 1, shotId = httpService:GenerateGUID(false)}, workspace:GetServerTimeNow() - 0.045)
+		end)
+		if not ok then
+			return false, 'the projectile remote errored'
+		end
+		if not accepted then
+			return true, 'the server did not accept the shot (is the bow still on cooldown?)'
+		end
+		return true
 	end
 
 	local function fireBows(switchDelay, returnToSword, target)
@@ -8682,11 +8730,19 @@ run(function()
 				-- Only equip a bow when there is something to shoot at and it is ready again.
 				if target and target.RootPart and bow.meta and (nextShotAt[bow.tool] or 0) <= tick() then
 					if switchToSlot(bow.slot) then
-						-- Give the equip a moment to register before firing (the original
-						-- projectile aura waits 0.1s here too).
-						task.wait(math.max(switchDelay, 0.1))
-						if shootAtTarget(bow, target) then
+						-- Wait until the game reports this bow as the held item, so the server
+						-- has it equipped before the shot reaches it.
+						local deadline = tick() + 0.6
+						while not (store.hand and store.hand.tool == bow.tool) and tick() < deadline do
+							task.wait()
+						end
+						task.wait(math.max(switchDelay, 0.05))
+						local sent, note = shootAtTarget(bow, target)
+						if sent then
 							nextShotAt[bow.tool] = tick() + bow.cooldown
+						end
+						if note then
+							reportFail(note)
 						end
 						task.wait(0.05)
 					end
@@ -8699,6 +8755,7 @@ run(function()
 		_G.autoShootLock = false
 		if not ok then
 			warn('[AutoShoot] ' .. tostring(err))
+			reportFail('script error, see the console')
 		end
 		return ok
 	end
