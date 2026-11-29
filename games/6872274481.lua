@@ -25102,9 +25102,9 @@ run(function()
 													local gapTicks = (lastHit - lastAccepted) * 60
 													if gapTicks > floorTicks + 0.5 and gapTicks < floorTicks * 1.5 then
 														if match.backup then
-															timingShift = math.min(timingShift + 0.0005, 1 / 60)
+															timingShift = math.min(timingShift + 0.0005, 0.005)
 														else
-															timingShift = math.max(timingShift - 0.0005, -0.03)
+															timingShift = math.max(timingShift - 0.0005, -0.01)
 														end
 													end
 												end
@@ -25301,12 +25301,12 @@ run(function()
 		Tooltip = 'Speed cap. Your sword cooldown sets the real max.'
 	})
 	HitGap = Killaura:CreateSlider({
-		Name = 'Delay between hits (ms)',
-		Min = 270,
+		Name = 'Hit delay (ms)',
+		Min = 260,
 		Max = 320,
-		Default = 285,
+		Default = 275,
 		Suffix = 'ms',
-		Tooltip = 'Time between hits for a 0.3s sword.\nServer floor is 283ms (17 ticks).\nPing and FPS are buffered for you.'
+		Tooltip = 'When each hit should reach the server, after the last one (0.3s sword).\n275 lands inside server tick 17 (267-283ms), the fastest the server takes.\nAbove 283 every hit waits for tick 18. Ping and FPS are handled for you.'
 	})
 	UncapFPS = Killaura:CreateToggle({
 		Name = 'Uncap FPS',
