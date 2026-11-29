@@ -25625,8 +25625,8 @@ run(function()
 
 	local function stopMoving()
 		moveDir = Vector3.zero
-		if entitylib.isAlive and entitylib.character.Humanoid then
-			entitylib.character.Humanoid:Move(Vector3.zero, false)
+		if entitylib.isAlive and entitylib.character.Humanoid and entitylib.character.RootPart then
+			entitylib.character.Humanoid:MoveTo(entitylib.character.RootPart.Position)
 		end
 	end
 
@@ -25675,11 +25675,19 @@ run(function()
 							moveDir = pickDirection(root)
 							nextTurn = tick() + 2 + math.random() * 2
 						end
-						humanoid:Move(moveDir, false)
+						-- MoveTo (a walk target, like click-to-move) is not reset by the game's keyboard controls every frame the way Move is.
+						if moveDir ~= Vector3.zero then
+							humanoid:MoveTo(root.Position + moveDir * 8)
+						else
+							humanoid:MoveTo(root.Position)
+						end
 
 						-- Only jump when landing ahead is safe, so a jump never carries us off an edge.
 						if SpamJump.Enabled and tick() >= nextJump and (moveDir == Vector3.zero or isSafe(root, moveDir)) then
-							humanoid.Jump = true
+							-- Forcing the state works where humanoid.Jump gets reset by the controls every frame.
+							if humanoid.FloorMaterial ~= Enum.Material.Air then
+								humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+							end
 							nextJump = tick() + 0.4 + math.random() * 0.3
 						end
 
