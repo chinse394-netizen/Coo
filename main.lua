@@ -64,7 +64,10 @@ local function finishLoading()
 	vape:Clean(playersService.LocalPlayer.OnTeleport:Connect(function()
 		if (not teleportedServers) and (not shared.VapeIndependent) then
 			teleportedServers = true
+			-- Wait for the new server to finish loading before reloading. Reloading on the loading
+			-- screen ran the downloads there, and Opiumware's HttpGet blocks, so the teleport hung.
 			local teleportScript = [[
+				repeat task.wait() until game:IsLoaded()
 				shared.vapereload = true
 				if shared.VapeDeveloper then
 					loadstring(readfile('Coo/loader.lua'), 'loader')()
