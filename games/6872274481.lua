@@ -24959,13 +24959,6 @@ run(function()
 				local predLast = 0
 				-- When the 2nd SwordHit event for the current hit goes out.
 				local secondAt = nil
-				-- Measured upload time (server hit stamp minus our send time), same idea as Nova's High Hitreg.
-				local upSamples = {}
-				local sendLog = {}
-				local lastAccepted = nil
-				local lastAcceptedBy = nil
-				-- Self-tuning offset: moves later when the backup is what landed, earlier when hits land a tick late.
-				local timingShift = 0
 				-- Smoothed frame time and ping, used to send each hit early by the right amount.
 				local frameDt = 1 / 60
 				local pingAhead = 0.035
@@ -25062,57 +25055,13 @@ run(function()
 										-- (rejected by the 17-tick cooldown) the 2nd still counts. Same packet, no extra wait.
 										if secondAt and serverNow >= secondAt then
 											secondAt = nil
-											if sendHit() then
-												table.insert(sendLog, {srv = workspace:GetServerTimeNow(), target = v.Character, backup = true})
-											end
+											sendHit()
 										end
 										-- Plan from the later of: the server's last confirmed hit, or the hit we expect landed.
 										local lastHit = v.Character and tonumber(v.Character:GetAttribute('LastDamageTakenTime')) or 0
+										local base = math.max(lastHit, predLast)
 										local swordSpeed = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
 										local hitGap = (HitGap.Value / 1000) * (swordSpeed / 0.3)
-										local floorTicks = math.max(math.floor(hitGap * 60 + 0.5), 1)
-										local upMid
-										if #upSamples >= 5 then
-											local sorted = table.clone(upSamples)
-											table.sort(sorted)
-											upMid = sorted[math.floor(#sorted / 2) + 1]
-										end
-										-- A new accepted hit on this target: match it to the send that caused it and learn the upload time.
-										if lastHit > 0 and (lastAcceptedBy ~= v.Character or not lastAccepted or lastHit > lastAccepted + 0.001) then
-											local match, bestErr = nil, math.huge
-											for i = #sendLog, 1, -1 do
-												local e = sendLog[i]
-												local age = lastHit - e.srv
-												if e.target == v.Character and age > -0.02 and age < 0.5 then
-													local err = upMid and math.abs(age - upMid) or (e.backup and math.huge or age)
-													if err < bestErr then
-														match, bestErr = e, err
-													end
-												end
-											end
-											if match then
-												local up = lastHit - match.srv
-												if up > 0 and up < 0.5 then
-													table.insert(upSamples, up)
-													if #upSamples > 30 then
-														table.remove(upSamples, 1)
-													end
-												end
-												if lastAccepted and lastAcceptedBy == v.Character then
-													local gapTicks = (lastHit - lastAccepted) * 60
-													if gapTicks > floorTicks + 0.5 and gapTicks < floorTicks * 1.5 then
-														if match.backup then
-															timingShift = math.min(timingShift + 0.0005, 0.005)
-														else
-															timingShift = math.max(timingShift - 0.0005, -0.01)
-														end
-													end
-												end
-											end
-											lastAccepted = lastHit
-											lastAcceptedBy = v.Character
-										end
-										local base = math.max(lastHit, predLast)
 										-- Read ping twice a second: half the round trip is the time a packet takes to reach the server.
 										if now - lastPingRead > 0.5 then
 											lastPingRead = now
@@ -25125,18 +25074,8 @@ run(function()
 										end
 										-- Send early by one-way ping plus half a frame, so low FPS does not make hits late.
 										local ahead = pingAhead + frameDt / 2
-										-- Once 5 hits are measured, use the real upload time instead of the ping guess.
-										if upMid then
-											ahead = upMid - timingShift
-										end
-										local due = base + hitGap - ahead
-										-- Under a frame to go: wait it out so the hit is not a whole frame late.
-										if due > serverNow and due - serverNow < math.min(frameDt, 1 / 60) then
-											repeat until workspace:GetServerTimeNow() >= due
-											serverNow = workspace:GetServerTimeNow()
-										end
-										if serverNow >= due then
-											predLast = serverNow + (upMid or ahead)
+										if serverNow >= base + hitGap - ahead then
+											predLast = serverNow + ahead
 											if not Swing.Enabled and not LegitAura.Enabled then
 												bedwars.SwordController:playSwordEffect(meta, false)
 												if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
@@ -25148,12 +25087,6 @@ run(function()
 												end
 											end
 											local sent = sendHit()
-											if sent then
-												table.insert(sendLog, {srv = serverNow, target = v.Character, backup = false})
-												if #sendLog > 40 then
-													table.remove(sendLog, 1)
-												end
-											end
 											-- Queue the 2nd event one server tick (1/60s) later, at least one of our frames.
 											secondAt = sent and serverNow + math.max(1 / 60, frameDt) or nil
 											if sent then
@@ -25301,12 +25234,12 @@ run(function()
 		Tooltip = 'Speed cap. Your sword cooldown sets the real max.'
 	})
 	HitGap = Killaura:CreateSlider({
-		Name = 'Hit delay (ms)',
-		Min = 260,
+		Name = 'Delay between hits (ms)',
+		Min = 270,
 		Max = 320,
-		Default = 275,
+		Default = 285,
 		Suffix = 'ms',
-		Tooltip = 'When each hit should reach the server, after the last one (0.3s sword).\n275 lands inside server tick 17 (267-283ms), the fastest the server takes.\nAbove 283 every hit waits for tick 18. Ping and FPS are handled for you.'
+		Tooltip = 'Time between hits for a 0.3s sword.\nServer floor is 283ms (17 ticks).\nPing and FPS are buffered for you.'
 	})
 	UncapFPS = Killaura:CreateToggle({
 		Name = 'Uncap FPS',
