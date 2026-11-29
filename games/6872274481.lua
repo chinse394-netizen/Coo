@@ -25567,6 +25567,28 @@ run(function()
 	local nextJump = 0
 	local chestVisited = {}
 	local busy = false
+	local nextActive = 0
+	local turnedThisLife = false
+
+	-- Bedwars flags you AFK on the server until its AfkController sees a big camera turn, then sends
+	-- AfkInfo {afk = false} once. Send it ourselves, straight to the remote, so the flag always clears.
+	local function markActive()
+		local sent = pcall(function()
+			bedwars.Client:Get('AfkInfo'):SendToServer({afk = false})
+		end)
+		if not sent then
+			pcall(function()
+				replicatedStorage.rbxts_include.node_modules['@rbxts'].net.out._NetManaged.AfkInfo:FireServer({afk = false})
+			end)
+		end
+	end
+
+	-- One big camera turn (over 60 degrees) so the game's own AfkController also reports us active.
+	local function turnCamera()
+		pcall(function()
+			gameCamera.CFrame = gameCamera.CFrame * CFrame.Angles(0, math.rad(90), 0)
+		end)
+	end
 
 	local rayParams = RaycastParams.new()
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -25725,11 +25747,27 @@ run(function()
 				local chests = collection('chest', AutoXP)
 				table.clear(chestVisited)
 				home, lastSafe, busy = nil, nil, false
+				turnedThisLife, nextActive = false, 0
+
+				-- Roblox's own 20 minute idle kick: drop its handlers, and answer it with a fake click if it still fires.
+				pcall(function()
+					for _, conn in getconnections(lplr.Idled) do
+						conn:Disable()
+					end
+				end)
+				AutoXP:Clean(lplr.Idled:Connect(function()
+					pcall(function()
+						local virtualUser = game:GetService('VirtualUser')
+						virtualUser:CaptureController()
+						virtualUser:ClickButton2(Vector2.zero)
+					end)
+				end))
 
 				-- New life: remember where we spawned as the area to stay around.
 				AutoXP:Clean(lplr.CharacterAdded:Connect(function()
 					home, lastSafe, busy = nil, nil, false
 					nextTurn = 0
+					turnedThisLife, nextActive = false, 0
 				end))
 
 				AutoXP:Clean(vapeEvents.MatchEndEvent.Event:Connect(function()
@@ -25750,6 +25788,15 @@ run(function()
 				end
 
 				repeat
+					-- Tell the server we are active every 15s, and turn the camera once per life.
+					if entitylib.isAlive and tick() >= nextActive then
+						nextActive = tick() + 15
+						if not turnedThisLife then
+							turnedThisLife = true
+							turnCamera()
+						end
+						markActive()
+					end
 					if entitylib.isAlive and store.matchState == 1 and not busy then
 						local root = entitylib.character.RootPart
 						local humanoid = entitylib.character.Humanoid
