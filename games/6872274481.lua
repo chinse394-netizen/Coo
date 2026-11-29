@@ -8539,6 +8539,10 @@ run(function()
 	local AutoShootRange
 	local AutoShootFOV
 	local AutoShootWaitDelay
+	local AutoShootAfterDelay
+	local AutoShootCooldown
+	local AutoShootCharge
+	local AutoShootNotify
 	local lastAutoShootTime = 0
 	local autoShootEnabled = false
 	local KillauraTargetCheck
@@ -8590,7 +8594,7 @@ run(function()
 								itemType = v.item.itemType,
 								proj = projType,
 								meta = projType and bedwars.ProjectileMeta[projType] or nil,
-								cooldown = tonumber(projectileSource.fireDelaySec) or (tostring(v.item.itemType):find('crossbow', 1, true) and 1.4 or 1.1)
+								source = projectileSource
 							})
 						end
 					end
@@ -8637,9 +8641,10 @@ run(function()
 
 	local lastNotify = 0
 	local function reportFail(reason)
+		if not AutoShootNotify.Enabled then return end
 		if tick() - lastNotify < 3 then return end
 		lastNotify = tick()
-		notif('AutoShoot', 'Shot not sent: ' .. reason, 4, 'warning')
+		notif('AutoShoot', 'Shot not sent: ' .. reason, 5, 'warning')
 	end
 
 	local function getProjectileRemote()
@@ -8680,7 +8685,18 @@ run(function()
 			return false, 'projectile remote not found'
 		end
 
-		local origin = root.Position + Vector3.new(0, 1.5, 0)
+		-- Start the shot where the game itself would: its launch position for this weapon,
+		-- plus the weapon's spawn offset (the built-in Projectile Aimbot builds positionFrom
+		-- the same way).
+		local launchPos = root.Position + Vector3.new(0, 1.5, 0)
+		pcall(function()
+			local native = bedwars.ProjectileController:getLaunchPosition(bow.tool)
+			if typeof(native) == 'Vector3' then
+				launchPos = native
+			end
+		end)
+		local spawnOffset = bow.source and bow.source.fromPositionOffset
+		local origin = launchPos + (typeof(spawnOffset) == 'Vector3' and spawnOffset or Vector3.zero)
 		local speed = bow.meta.launchVelocity or 100
 		local gravity = bow.meta.gravitationalAcceleration or 196.2
 		local velocity
@@ -8688,7 +8704,7 @@ run(function()
 		local silentAim = vape.Modules and vape.Modules.SilentAim
 		if silentAim and silentAim.Enabled and silentAim.SolveShot then
 			local rough = (targetRoot.Position - origin).Unit * speed
-			local solved, result = pcall(silentAim.SolveShot, table.pack(bow.tool, bow.proj, bow.proj, origin, root.Position, rough))
+			local solved, result = pcall(silentAim.SolveShot, table.pack(bow.tool, bow.proj, bow.proj, origin, launchPos, rough))
 			if solved and typeof(result) == 'Vector3' then
 				velocity = result
 			end
@@ -8704,17 +8720,19 @@ run(function()
 			velocity = CFrame.lookAt(origin, aim).LookVector * speed
 		end
 
+		local id = httpService:GenerateGUID(true)
+		local charge = AutoShootCharge.Value
 		pcall(function()
-			bedwars.ProjectileController:createLocalProjectile(bow.meta, bow.proj, bow.proj, origin, nil, velocity, {drawDurationSeconds = 1})
+			bedwars.ProjectileController:createLocalProjectile(bow.meta, bow.proj, bow.proj, origin, id, velocity, {drawDurationSeconds = charge})
 		end)
 		local ok, accepted = pcall(function()
-			return remote:InvokeServer(bow.tool, bow.proj, bow.proj, origin, root.Position, velocity, httpService:GenerateGUID(true), {drawDurationSeconds = 1, shotId = httpService:GenerateGUID(false)}, workspace:GetServerTimeNow() - 0.045)
+			return remote:InvokeServer(bow.tool, bow.proj, bow.proj, origin, launchPos, velocity, id, {drawDurationSeconds = charge, shotId = httpService:GenerateGUID(false)}, workspace:GetServerTimeNow() - 0.045)
 		end)
 		if not ok then
 			return false, 'the projectile remote errored'
 		end
 		if not accepted then
-			return true, 'the server did not accept the shot (is the bow still on cooldown?)'
+			return true, string.format('the server did not accept the shot (bow in hand: %s). Try a longer Switch Delay or Bow Cooldown.', tostring(store.hand and store.hand.tool == bow.tool))
 		end
 		return true
 	end
@@ -8730,21 +8748,22 @@ run(function()
 				-- Only equip a bow when there is something to shoot at and it is ready again.
 				if target and target.RootPart and bow.meta and (nextShotAt[bow.tool] or 0) <= tick() then
 					if switchToSlot(bow.slot) then
-						-- Wait until the game reports this bow as the held item, so the server
-						-- has it equipped before the shot reaches it.
+						-- Wait until the game reports this bow as the held item, then the extra
+						-- Switch Delay, so the server has it equipped before the shot arrives.
 						local deadline = tick() + 0.6
 						while not (store.hand and store.hand.tool == bow.tool) and tick() < deadline do
 							task.wait()
 						end
-						task.wait(math.max(switchDelay, 0.05))
+						task.wait(switchDelay)
 						local sent, note = shootAtTarget(bow, target)
 						if sent then
-							nextShotAt[bow.tool] = tick() + bow.cooldown
+							nextShotAt[bow.tool] = tick() + AutoShootCooldown.Value
 						end
 						if note then
 							reportFail(note)
 						end
-						task.wait(0.05)
+						-- Stay on the bow briefly before switching away.
+						task.wait(AutoShootAfterDelay.Value)
 					end
 				end
 			end
@@ -8874,7 +8893,7 @@ run(function()
 							local bows = getBows()
 							if #bows > 0 then
 								task.wait(AutoShootWaitDelay.Value)
-								fireBows(0.05, false, getTarget())
+								fireBows(AutoShootSwitchSpeed.Value, false, getTarget())
 							end
 						end)
 					end
@@ -8949,11 +8968,47 @@ run(function()
 	AutoShootSwitchSpeed = AutoShoot:CreateSlider({
 		Name = 'Switch Delay',
 		Min = 0,
-		Max = 0.2,
-		Default = 0.05,
+		Max = 1.5,
+		Default = 0.25,
 		Decimal = 100,
 		Suffix = 's',
-		Tooltip = 'Delay between switching and shooting (lower = faster)'
+		Tooltip = 'Wait after the bow is in your hand before shooting.\nRaise it if the server rejects shots.'
+	})
+
+	AutoShootAfterDelay = AutoShoot:CreateSlider({
+		Name = 'Switch Back Delay',
+		Min = 0,
+		Max = 1,
+		Default = 0.15,
+		Decimal = 100,
+		Suffix = 's',
+		Tooltip = 'How long to keep the bow out after shooting\nbefore switching away.'
+	})
+
+	AutoShootCooldown = AutoShoot:CreateSlider({
+		Name = 'Bow Cooldown',
+		Min = 0.1,
+		Max = 3,
+		Default = 1.1,
+		Decimal = 10,
+		Suffix = 's',
+		Tooltip = 'Minimum time before the same bow shoots again.\nCrossbows usually need about 1.4.'
+	})
+
+	AutoShootCharge = AutoShoot:CreateSlider({
+		Name = 'Charge Sent',
+		Min = 0.1,
+		Max = 5,
+		Default = 1,
+		Decimal = 10,
+		Suffix = 's',
+		Tooltip = 'Draw time reported to the server with each shot.'
+	})
+
+	AutoShootNotify = AutoShoot:CreateToggle({
+		Name = 'Show failures',
+		Default = true,
+		Tooltip = 'Show a notification when a shot cannot be sent.'
 	})
 	
 	AutoShootWaitDelay = AutoShoot:CreateSlider({
