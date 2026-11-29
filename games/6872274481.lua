@@ -27144,3 +27144,430 @@ run(function()
 		Tooltip = 'Shows what the bot is doing and its target\'s weak spots.'
 	})
 end)
+
+run(function()
+	local WeaknessFinder
+	local Notify
+	local ShowPanel
+	local stats = {}
+	local reported = {}
+	local panelGui
+	local panelLabel
+	local nextReport = 0
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	-- Rays ignore every character and the camera
+	local function refreshFilter()
+		local ignore = {gameCamera}
+		for _, plr in playersService:GetPlayers() do
+			if plr.Character then
+				table.insert(ignore, plr.Character)
+			end
+		end
+		rayParams.FilterDescendantsInstances = ignore
+	end
+
+	local function groundBelow(pos, depth)
+		return workspace:Raycast(pos, Vector3.new(0, -depth, 0), rayParams) ~= nil
+	end
+
+	-- How many of the 4 sides around a spot drop into the void
+	local function edgeExposure(pos)
+		local count = 0
+		for _, dir in {Vector3.xAxis, -Vector3.xAxis, Vector3.zAxis, -Vector3.zAxis} do
+			if not groundBelow(pos + dir * 4, 20) then
+				count += 1
+			end
+		end
+		return count
+	end
+
+	local function newStats()
+		return {
+			behind = {},
+			reacted = 0,
+			missed = 0,
+			bridgeTime = 0,
+			bridgeDist = 0,
+			edgeTime = 0,
+			groundTime = 0,
+			falling = false,
+			fallAt = 0,
+			falls = 0,
+			saves = 0,
+			fightTime = 0,
+			fightAir = 0,
+			turnSum = 0,
+			turnCount = 0,
+			lastDir = nil,
+			lowTime = 0,
+			lowFlee = 0,
+			shots = 0,
+			pearls = 0
+		}
+	end
+
+	-- Enemies of this player (us included) within range
+	local function enemiesNear(plr, pos, range)
+		local list = {}
+		for _, other in playersService:GetPlayers() do
+			local root = other ~= plr and other.Character and other.Character.PrimaryPart
+			if root and other:GetAttribute('Team') ~= plr:GetAttribute('Team') then
+				local dist = (root.Position - pos).Magnitude
+				if dist < range then
+					table.insert(list, {player = other, pos = root.Position, dist = dist})
+				end
+			end
+		end
+		return list
+	end
+
+	-- Watch one player for 0.2s worth of gameplay
+	local function sample(ent, dt)
+		local plr = ent.Player
+		local s = stats[plr]
+		if not s then
+			s = newStats()
+			stats[plr] = s
+		end
+
+		local root = ent.RootPart
+		local pos = root.Position
+		local vel = root.AssemblyLinearVelocity
+		local flatVel = Vector3.new(vel.X, 0, vel.Z)
+		local speed = flatVel.Magnitude
+		local look = root.CFrame.LookVector
+		look = Vector3.new(look.X, 0, look.Z)
+		look = look.Magnitude > 0 and look.Unit or Vector3.zAxis
+		local grounded = math.abs(vel.Y) < 3 and groundBelow(pos, 5)
+		local exposure = edgeExposure(pos)
+		local enemies = enemiesNear(plr, pos, 15)
+
+		-- Sneak attacks: does someone get behind them, and do they turn around within 1.5s?
+		local stillBehind = {}
+		for _, e in enemies do
+			local rel = Vector3.new(e.pos.X - pos.X, 0, e.pos.Z - pos.Z)
+			if rel.Magnitude > 0.1 then
+				local dot = look:Dot(rel.Unit)
+				local episode = s.behind[e.player]
+				if dot < -0.4 then
+					stillBehind[e.player] = true
+					if not episode then
+						s.behind[e.player] = {start = tick(), counted = false}
+					elseif not episode.counted and tick() - episode.start > 1.5 then
+						episode.counted = true
+						s.missed += 1
+					end
+				elseif dot > 0.3 and episode then
+					stillBehind[e.player] = nil
+					if not episode.counted then
+						s.reacted += 1
+					end
+					s.behind[e.player] = nil
+				end
+			end
+		end
+		for other in s.behind do
+			if not stillBehind[other] then
+				s.behind[other] = nil
+			end
+		end
+
+		-- Bridging and standing on edges
+		if grounded then
+			s.groundTime += dt
+			if exposure >= 2 then
+				if speed > 1.5 then
+					s.bridgeTime += dt
+					s.bridgeDist += speed * dt
+				else
+					s.edgeTime += dt
+				end
+			end
+		end
+
+		-- Falls into the void and whether they save themselves
+		if not s.falling and vel.Y < -35 and not groundBelow(pos, 80) then
+			s.falling = true
+			s.fallAt = tick()
+		elseif s.falling then
+			if grounded then
+				s.falling = false
+				s.falls += 1
+				s.saves += 1
+			elseif tick() - s.fallAt > 6 then
+				s.falling = false
+				s.falls += 1
+			end
+		end
+
+		-- Close fights: do they strafe, do they jump a lot, do they run when low?
+		local nearest
+		for _, e in enemies do
+			if not nearest or e.dist < nearest.dist then
+				nearest = e
+			end
+		end
+		if nearest and nearest.dist < 8 then
+			s.fightTime += dt
+			if not grounded then
+				s.fightAir += dt
+			end
+			if speed > 3 then
+				local dir = flatVel.Unit
+				if s.lastDir then
+					s.turnSum += math.deg(math.acos(math.clamp(dir:Dot(s.lastDir), -1, 1)))
+					s.turnCount += 1
+				end
+				s.lastDir = dir
+			end
+		else
+			s.lastDir = nil
+		end
+
+		local maxHealth = ent.MaxHealth or 100
+		if nearest and ent.Health / maxHealth < 0.35 then
+			s.lowTime += dt
+			local away = Vector3.new(pos.X - nearest.pos.X, 0, pos.Z - nearest.pos.Z)
+			if away.Magnitude > 0.1 and flatVel:Dot(away.Unit) > 4 then
+				s.lowFlee += dt
+			end
+		end
+	end
+
+	local function gearWeaknesses(plr, list)
+		local inv = store.inventories[plr]
+		if not inv then
+			return
+		end
+		local armor = 0
+		for _, item in (inv.armor or {}) do
+			local meta = type(item) == 'table' and bedwars.ItemMeta[item.itemType]
+			if meta and meta.armor then
+				armor += meta.armor.damageReductionMultiplier or 0
+			end
+		end
+		local sword, blocks, pearl, bow = 0, 0, false, false
+		for _, item in (inv.items or {}) do
+			local meta = bedwars.ItemMeta[item.itemType]
+			if meta then
+				if meta.sword and (meta.sword.damage or 0) > sword then
+					sword = meta.sword.damage
+				end
+				if meta.block then
+					blocks += item.amount or 0
+				end
+				if meta.projectileSource and meta.projectileSource.ammoItemTypes and table.find(meta.projectileSource.ammoItemTypes, 'arrow') then
+					bow = true
+				end
+			end
+			if item.itemType == 'telepearl' then
+				pearl = true
+			end
+		end
+		if armor < 0.05 then
+			table.insert(list, {key = 'armor', text = 'no armor'})
+		end
+		if sword <= 20 then
+			table.insert(list, {key = 'sword', text = 'weak sword'})
+		end
+		if blocks == 0 then
+			table.insert(list, {key = 'blocks', text = 'no blocks, can\'t bridge to you or clutch'})
+		end
+		if not pearl then
+			table.insert(list, {key = 'pearl', text = 'no pearl, can\'t escape'})
+		end
+		if not bow then
+			table.insert(list, {key = 'bow', text = 'no bow, fight them from range'})
+		end
+	end
+
+	-- Turn what we saw into weaknesses plus how to use them
+	local function findWeaknesses(plr)
+		local s = stats[plr]
+		local list = {}
+		if not s then
+			return list
+		end
+
+		local episodes = s.missed + s.reacted
+		if s.missed >= 3 and s.missed > s.reacted * 1.5 then
+			table.insert(list, {key = 'behind', text = 'doesn\'t watch behind them (missed '..s.missed..'/'..episodes..'), pearl behind them and sneak attack'})
+		end
+
+		if s.bridgeTime >= 4 then
+			local bridgeSpeed = s.bridgeDist / s.bridgeTime
+			if bridgeSpeed < 7 then
+				table.insert(list, {key = 'bridge', text = string.format('bridges slow (%.1f studs/s), shoot them off their bridge', bridgeSpeed)})
+			end
+		end
+
+		if s.falls >= 1 and s.saves == 0 then
+			table.insert(list, {key = 'clutch', text = 'can\'t clutch (fell '..s.falls..', saved 0), knock them off edges'})
+		elseif s.falls >= 2 and s.saves / s.falls < 0.5 then
+			table.insert(list, {key = 'clutch', text = 'bad at clutching (saved '..s.saves..'/'..s.falls..'), knock them off edges'})
+		end
+
+		if s.turnCount >= 15 and s.turnSum / s.turnCount < 12 then
+			table.insert(list, {key = 'strafe', text = 'doesn\'t strafe, walks straight at you, easy combos'})
+		end
+
+		if s.fightTime >= 3 and s.fightAir / s.fightTime > 0.5 then
+			table.insert(list, {key = 'jump', text = 'jumps a lot in fights, predictable, bow them mid-air'})
+		end
+
+		if s.lowTime >= 3 and s.lowFlee / s.lowTime < 0.2 then
+			table.insert(list, {key = 'low', text = 'doesn\'t run when low, keep pushing'})
+		end
+
+		if s.groundTime >= 15 and s.edgeTime / s.groundTime > 0.35 then
+			table.insert(list, {key = 'edge', text = 'stands near edges a lot, knock them off'})
+		end
+
+		if s.shots >= 6 then
+			table.insert(list, {key = 'archer', text = 'spams bow ('..s.shots..' shots), zig-zag and close in fast'})
+		end
+
+		if s.pearls >= 1 then
+			table.insert(list, {key = 'pearler', text = 'uses pearls ('..s.pearls..'), expect pearl escapes'})
+		end
+
+		gearWeaknesses(plr, list)
+		return list
+	end
+
+	local function makePanel()
+		panelGui = Instance.new('ScreenGui')
+		panelGui.Name = 'WeaknessFinder'
+		panelGui.ResetOnSpawn = false
+		panelLabel = Instance.new('TextLabel')
+		panelLabel.AutomaticSize = Enum.AutomaticSize.Y
+		panelLabel.Size = UDim2.fromOffset(380, 0)
+		panelLabel.Position = UDim2.new(1, -390, 0.3, 0)
+		panelLabel.BackgroundTransparency = 0.45
+		panelLabel.BackgroundColor3 = Color3.new(0, 0, 0)
+		panelLabel.TextColor3 = Color3.new(1, 1, 1)
+		panelLabel.TextXAlignment = Enum.TextXAlignment.Left
+		panelLabel.TextYAlignment = Enum.TextYAlignment.Top
+		panelLabel.TextWrapped = true
+		panelLabel.RichText = true
+		panelLabel.Font = Enum.Font.GothamMedium
+		panelLabel.TextSize = 12
+		panelLabel.Text = ''
+		panelLabel.Parent = panelGui
+		local ok = pcall(function()
+			panelGui.Parent = gethui and gethui() or coreGui
+		end)
+		if not ok then
+			panelGui.Parent = lplr:WaitForChild('PlayerGui')
+		end
+	end
+
+	local function report()
+		local lines = {'<b>Weakness Finder</b>'}
+		for _, ent in entitylib.List do
+			local plr = ent.Player
+			if plr and ent.Targetable then
+				local list = findWeaknesses(plr)
+				reported[plr] = reported[plr] or {}
+				local texts = {}
+				for _, weakness in list do
+					table.insert(texts, weakness.text)
+					if not reported[plr][weakness.key] then
+						reported[plr][weakness.key] = true
+						if Notify.Enabled then
+							notif('Weakness Finder', plr.Name..': '..weakness.text, 8)
+						end
+					end
+				end
+				if #texts > 0 then
+					table.insert(lines, '<b>'..plr.Name..'</b> (@'..plr.DisplayName..')')
+					for _, text in texts do
+						table.insert(lines, '  • '..text)
+					end
+				end
+			end
+		end
+		if panelLabel then
+			panelLabel.Text = table.concat(lines, '\n')
+			panelGui.Enabled = ShowPanel.Enabled and WeaknessFinder.Enabled
+		end
+	end
+
+	WeaknessFinder = vape.Categories.Utility:CreateModule({
+		Name = 'WeaknessFinder',
+		Function = function(callback)
+			if callback then
+				table.clear(stats)
+				table.clear(reported)
+				if not panelGui then
+					makePanel()
+				end
+
+				-- Count each player's arrows and pearls
+				WeaknessFinder:Clean(workspace.DescendantAdded:Connect(function(obj)
+					if obj:IsA('Model') or obj:IsA('BasePart') then
+						task.defer(function()
+							local shooter = obj.Parent and obj:GetAttribute('ProjectileShooter')
+							local plr = shooter and playersService:GetPlayerByUserId(shooter)
+							if plr and plr ~= lplr then
+								stats[plr] = stats[plr] or newStats()
+								if obj.Name:find('telepearl') then
+									stats[plr].pearls += 1
+								elseif obj.Name:find('arrow') then
+									stats[plr].shots += 1
+								end
+							end
+						end)
+					end
+				end))
+
+				-- New match: start fresh
+				WeaknessFinder:Clean(vapeEvents.MatchEndEvent.Event:Connect(function()
+					task.delay(5, function()
+						table.clear(stats)
+						table.clear(reported)
+					end)
+				end))
+
+				WeaknessFinder:Clean(playersService.PlayerRemoving:Connect(function(plr)
+					stats[plr] = nil
+					reported[plr] = nil
+				end))
+
+				local last = tick()
+				repeat
+					local dt = tick() - last
+					last = tick()
+					refreshFilter()
+					for _, ent in entitylib.List do
+						if ent.Player and ent.Targetable and ent.RootPart and ent.Health and ent.Health > 0 then
+							pcall(sample, ent, dt)
+						end
+					end
+					if tick() >= nextReport then
+						nextReport = tick() + 2
+						pcall(report)
+					end
+					task.wait(0.2)
+				until not WeaknessFinder.Enabled
+			end
+			if panelGui then
+				panelGui.Enabled = false
+			end
+		end,
+		Tooltip = 'Watches every enemy all match and tells you their weak spots by username (sneak attacks, bridging, clutching, strafing, gear).'
+	})
+	Notify = WeaknessFinder:CreateToggle({
+		Name = 'Notify',
+		Default = true,
+		Tooltip = 'Sends a notification when a new weakness is found.'
+	})
+	ShowPanel = WeaknessFinder:CreateToggle({
+		Name = 'Show panel',
+		Default = true,
+		Tooltip = 'Shows every player\'s weaknesses on the right side of the screen.'
+	})
+end)
