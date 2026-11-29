@@ -25897,8 +25897,9 @@ run(function()
 	local lootUntil = 0
 	local busy = false
 	local shooting = false
-	local scaffoldUntil = 0
-	local scaffoldOurs = false
+	local towerUntil = 0
+	local centerPos
+	local middleDone = false
 	local pearlThrown = false
 	local lastHealth = 100
 	local nextActive = 0
@@ -25957,10 +25958,6 @@ run(function()
 			setModule(name, false)
 		end
 		table.clear(enabledByUs)
-		if scaffoldOurs then
-			setModule('Scaffold', false)
-			scaffoldOurs = false
-		end
 	end
 
 	local function startModules()
@@ -25979,23 +25976,6 @@ run(function()
 			for _, name in BEDWARS_MODULES do
 				useModule(name)
 			end
-		end
-	end
-
-	-- Scaffold is only on while we need it, so we don't waste blocks
-	local function wantScaffold(seconds)
-		scaffoldUntil = math.max(scaffoldUntil, tick() + seconds)
-		local mod = getModule('Scaffold')
-		if mod and not mod.Enabled then
-			setModule('Scaffold', true)
-			scaffoldOurs = true
-		end
-	end
-
-	local function updateScaffold()
-		if scaffoldOurs and tick() > scaffoldUntil then
-			setModule('Scaffold', false)
-			scaffoldOurs = false
 		end
 	end
 
@@ -26069,6 +26049,107 @@ run(function()
 			end
 		end
 		return total
+	end
+
+	local ADJACENT = {Vector3.new(3, 0, 0), Vector3.new(-3, 0, 0), Vector3.new(0, 0, 3), Vector3.new(0, 0, -3), Vector3.new(0, 3, 0), Vector3.new(0, -3, 0)}
+
+	local function getBlockType()
+		local wool = getWool()
+		if wool then
+			return wool
+		end
+		for _, item in store.inventory.inventory.items do
+			local meta = bedwars.ItemMeta[item.itemType]
+			if meta and meta.block then
+				return item.itemType
+			end
+		end
+	end
+
+	local function hasAdjacent(cell)
+		for _, offset in ADJACENT do
+			if getPlacedBlock(cell + offset) then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Place one block in a grid cell. Only works next to an existing block, like a real player.
+	local function placeCell(cell)
+		if getPlacedBlock(cell) then
+			return true
+		end
+		local blockType = getBlockType()
+		if not blockType or not hasAdjacent(cell) then
+			return false
+		end
+		task.spawn(bedwars.placeBlock, cell, blockType)
+		return true
+	end
+
+	-- The grid cell right under our feet
+	local function feetCell(root)
+		return roundPos(root.Position - Vector3.new(0, entitylib.character.HipHeight + 1.5, 0))
+	end
+
+	-- Bridge one block forward along the main axis, and only walk onto blocks that are really there
+	local function bridgeStep(humanoid, root, dir)
+		local snap = math.abs(dir.X) >= math.abs(dir.Z) and Vector3.new(math.sign(dir.X), 0, 0) or Vector3.new(0, 0, math.sign(dir.Z))
+		local under = feetCell(root)
+		if not getPlacedBlock(under) and not groundAt(root.Position, 6) then
+			placeCell(under)
+			humanoid:MoveTo(root.Position)
+			return true
+		end
+		local first = under + snap * 3
+		local second = first + snap * 3
+		if not placeCell(first) then
+			humanoid:MoveTo(root.Position)
+			return false
+		end
+		placeCell(second)
+		if getPlacedBlock(first) then
+			local goal = getPlacedBlock(second) and second or first
+			humanoid:MoveTo(Vector3.new(goal.X, root.Position.Y, goal.Z))
+		else
+			humanoid:MoveTo(root.Position)
+		end
+		return true
+	end
+
+	-- Clutch: put a block under us, or build toward the spot under us from the nearest block
+	local function clutchPlace(root)
+		local under = feetCell(root)
+		for _, cell in {under, under - Vector3.new(0, 3, 0)} do
+			if getPlacedBlock(cell) or placeCell(cell) then
+				return true
+			end
+		end
+		local center = bedwars.BlockController:getBlockPosition(under)
+		local list = getBlocksInPoints(center - Vector3.new(3, 3, 3), center + Vector3.new(3, 3, 3))
+		local nearest, best = nil, math.huge
+		for _, pos in list do
+			local d = (pos - under).Magnitude
+			if d < best then
+				nearest, best = pos, d
+			end
+		end
+		if nearest then
+			local diff = under - nearest
+			local ax, ay, az = math.abs(diff.X), math.abs(diff.Y), math.abs(diff.Z)
+			local snap
+			if ax >= ay and ax >= az then
+				snap = Vector3.new(math.sign(diff.X), 0, 0)
+			elseif az >= ay then
+				snap = Vector3.new(0, 0, math.sign(diff.Z))
+			else
+				snap = Vector3.new(0, math.sign(diff.Y), 0)
+			end
+			placeCell(nearest + snap * 3)
+			return true
+		end
+		return false
 	end
 
 	local function armorReduction(armor)
@@ -26319,7 +26400,7 @@ run(function()
 		end
 	end
 
-	-- Walk toward a spot. Bridges with Scaffold over gaps, towers up with jumps. Returns false if it can't get there.
+	-- Walk toward a spot. Bridges over gaps with our own blocks, towers up with jumps. Returns false if it can't get there.
 	local function travelTo(humanoid, root, goal, stopDist)
 		local flat = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z)
 		local dist = flat.Magnitude
@@ -26337,18 +26418,18 @@ run(function()
 		if dist <= 0.1 or lineSafe(root.Position, nextPos) then
 			stepTo(humanoid, root, nextPos)
 		elseif Bridge.Enabled and blocks > 0 then
-			-- Bridge: short steps so Scaffold keeps up
-			wantScaffold(1.5)
-			stepTo(humanoid, root, root.Position + dir * math.min(step, 3))
+			if not bridgeStep(humanoid, root, dir) then
+				return false
+			end
 		else
 			stopMoving()
 			return false
 		end
 
-		-- Goal is higher: jump, and tower with Scaffold if we're right under it
+		-- Goal is higher: jump, and tower up (block under us at the top of the jump) if we're right under it
 		if up > 2.5 and humanoid.FloorMaterial ~= Enum.Material.Air then
 			if dist < 4 and Bridge.Enabled and blocks > 0 then
-				wantScaffold(1)
+				towerUntil = tick() + 0.7
 			end
 			jump(humanoid)
 		end
@@ -26435,10 +26516,10 @@ run(function()
 		return true
 	end
 
-	-- Falling with nothing under us: walk back with Scaffold on, pearl if that's not enough
+	-- Falling with nothing under us: place blocks under us and walk back, pearl if that is not enough
 	local function handleClutch(humanoid, root)
-		local falling = humanoid.FloorMaterial == Enum.Material.Air and root.AssemblyLinearVelocity.Y < -25
-		if not falling or groundAt(root.Position, 25) then
+		local falling = humanoid.FloorMaterial == Enum.Material.Air and root.AssemblyLinearVelocity.Y < -10
+		if not falling or groundAt(root.Position, 15) then
 			if humanoid.FloorMaterial ~= Enum.Material.Air then
 				pearlThrown = false
 			end
@@ -26447,14 +26528,14 @@ run(function()
 
 		state = 'Clutch'
 		if countBlocks() > 0 then
-			wantScaffold(1.5)
+			clutchPlace(root)
 		end
 		if lastSafe then
 			stepTo(humanoid, root, lastSafe)
 		end
 
 		local dropped = lastSafe and (lastSafe.Y - root.Position.Y) or 0
-		if not pearlThrown and (dropped > 10 or root.AssemblyLinearVelocity.Y < -70) then
+		if not pearlThrown and (dropped > 8 or root.AssemblyLinearVelocity.Y < -60) then
 			local spot = getNearGround(20) or lastSafe
 			if throwPearl(root, spot) then
 				pearlThrown = true
@@ -26469,7 +26550,7 @@ run(function()
 			if chestPart.Parent and (chestVisited[chestPart] or 0) < tick() then
 				local dist = (chestPart.Position - root.Position).Magnitude
 				if dist < bestDist and math.abs(chestPart.Position.Y - root.Position.Y) < 8 then
-					if lineSafe(root.Position, chestPart.Position) or (Bridge.Enabled and countBlocks() >= dist / 3) then
+					if lineSafe(root.Position, chestPart.Position) or (Bridge.Enabled and dist < 30 and countBlocks() >= dist / 3 + 2) then
 						best, bestDist = chestPart, dist
 					end
 				end
@@ -26484,10 +26565,10 @@ run(function()
 		chestVisited[chestPart] = tick() + 45
 		local started = tick()
 		repeat
-			if (chestPart.Position - root.Position).Magnitude <= 5 then
+			if (chestPart.Position - root.Position).Magnitude <= 6 then
 				break
 			end
-			if not travelTo(humanoid, root, chestPart.Position, 3.5) then
+			if not travelTo(humanoid, root, chestPart.Position, 5) then
 				break
 			end
 			task.wait(0.1)
@@ -26507,18 +26588,27 @@ run(function()
 					end)
 				end
 			end
-			task.wait(0.35)
+			task.wait(0.15)
 			local folder = chestPart:FindFirstChild('ChestFolderValue')
 			local chest = folder and folder.Value
 			if chest then
+				-- Take every item at once instead of one by one
+				local pending = 0
 				for _, item in chest:GetChildren() do
 					if item:IsA('Accessory') then
-						pcall(function()
-							bedwars.Client:GetNamespace('Inventory'):Get('ChestGetItem'):CallServer(chest, item)
+						pending += 1
+						task.spawn(function()
+							pcall(function()
+								bedwars.Client:GetNamespace('Inventory'):Get('ChestGetItem'):CallServer(chest, item)
+							end)
+							pending -= 1
 						end)
-						task.wait(0.12)
 					end
 				end
+				local waitUntil = tick() + 1
+				repeat
+					task.wait()
+				until pending <= 0 or tick() > waitUntil
 			end
 			pcall(function()
 				if bedwars.AppController:isAppOpen('ChestApp') then
@@ -26666,7 +26756,14 @@ run(function()
 		local root = char.RootPart
 		local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
 		refreshFilter()
-		updateScaffold()
+
+		-- Tower: at the top of a jump, drop a block under our feet
+		if tick() < towerUntil and not grounded and root.AssemblyLinearVelocity.Y < 8 then
+			local under = feetCell(root)
+			if not getPlacedBlock(under) then
+				placeCell(under)
+			end
+		end
 
 		if grounded and groundAt(root.Position) then
 			lastSafe = root.Position
@@ -26769,7 +26866,36 @@ run(function()
 			end
 		end
 
-		-- 9. Hunt: go toward the best target even if far
+		-- 9. Skywars: bridge to the middle once our island is looted
+		if isSkywars() and not middleDone then
+			if not centerPos then
+				local sum, count = Vector3.zero, 0
+				for _, chestPart in chests do
+					if chestPart.Parent then
+						sum += chestPart.Position
+						count += 1
+					end
+				end
+				centerPos = count > 0 and sum / count or nil
+			end
+			if centerPos then
+				local flat = Vector3.new(centerPos.X - root.Position.X, 0, centerPos.Z - root.Position.Z).Magnitude
+				if flat < 12 then
+					middleDone = true
+				elseif lineSafe(root.Position, centerPos) or countBlocks() >= flat / 3 + 2 then
+					state = 'To middle'
+					if travelTo(humanoid, root, Vector3.new(centerPos.X, root.Position.Y, centerPos.Z), 8) then
+						return
+					end
+				elseif not p then
+					state = 'Waiting for blocks'
+					stopMoving()
+					return
+				end
+			end
+		end
+
+		-- 10. Hunt: go toward the best target even if far
 		if p then
 			state = 'Hunt'
 			if not travelTo(humanoid, root, p.pos, 4) and UseBow.Enabled and not shooting and tick() >= nextShot then
@@ -26791,6 +26917,7 @@ run(function()
 				table.clear(profiles)
 				table.clear(projectiles)
 				target, lastSafe, busy, shooting = nil, nil, false, false
+				centerPos, middleDone = nil, false
 				matchStart = store.matchState == 1 and tick() - 30 or tick()
 				nextActive = 0
 				if not infoGui then
@@ -26846,6 +26973,7 @@ run(function()
 					if store.matchState == 1 and not wasRunning then
 						matchStart = tick()
 						table.clear(chestVisited)
+						centerPos, middleDone = nil, false
 					end
 					wasRunning = store.matchState == 1
 
@@ -26909,7 +27037,7 @@ run(function()
 	Bridge = AutoWin:CreateToggle({
 		Name = 'Bridge',
 		Default = true,
-		Tooltip = 'Uses Scaffold to cross gaps and tower up.'
+		Tooltip = 'Places its own blocks to cross gaps and tower up.'
 	})
 	Clutch = AutoWin:CreateToggle({
 		Name = 'Clutch',
