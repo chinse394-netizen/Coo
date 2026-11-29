@@ -3187,15 +3187,6 @@ run(function()
 			pingLead = math.clamp(ping * (PingComp.Value / 100), 0, 0.35)
 		end
 		local leadOffset = Vector3.new(velUsed.X, 0, velUsed.Z) * pingLead
-		if usingAimlib then
-			-- aimlib does the ping lead inside SolveTrajectory, so leadOffset stays zero.
-			-- Live server-hit tests: leading by 2x ping hit 10/12 shots against 6/12 at 1x
-			-- (the server is further ahead than one ping). So 100% on the slider = 2x ping.
-			leadOffset = Vector3.zero
-			if prediction.setlag and pingOk and type(ping) == 'number' then
-				prediction.setlag(math.clamp(ping * 2 * (PingComp.Value / 100), 0, 0.5))
-			end
-		end
 		local function aimAt(point, arc)
 			local c1, i1, f1 = prediction.SolveTrajectory(spawnPos, projSpeed, gravity, point + leadOffset, velUsed, playerGravity, plr.HipHeight, plr.Jumping and 42.6 or nil, rayCheck, airFlag, plr.RootPart.Position + leadOffset, plr.RootPart, nil, true, arc)
 			if not c1 then return nil end
