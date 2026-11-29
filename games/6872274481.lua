@@ -8541,6 +8541,11 @@ run(function()
 	local autoShootEnabled = false
 	local KillauraTargetCheck
 	local FirstPersonCheck
+	local projectileRemote
+	local nextShotAt = {}
+	local lastTargetEntity
+	local rayCheck = RaycastParams.new()
+	rayCheck.FilterType = Enum.RaycastFilterType.Include
 	_G.autoShootLock = _G.autoShootLock or false
 	local cachedBows = {}
 	local cachedSwordSlot = nil
@@ -8576,7 +8581,15 @@ run(function()
 					if itemMeta.projectileSource then
 						local projectileSource = itemMeta.projectileSource
 						if projectileSource.ammoItemTypes and table.find(projectileSource.ammoItemTypes, 'arrow') then
-							table.insert(cachedBows, i - 1)
+							local projType = type(projectileSource.projectileType) == 'function' and projectileSource.projectileType('arrow') or projectileSource.projectileType
+							table.insert(cachedBows, {
+								slot = i - 1,
+								tool = v.item.tool,
+								itemType = v.item.itemType,
+								proj = projType,
+								meta = projType and bedwars.ProjectileMeta[projType] or nil,
+								cooldown = tonumber(projectileSource.fireDelaySec) or (tostring(v.item.itemType):find('crossbow', 1, true) and 1.4 or 1.1)
+							})
 						end
 					end
 					if itemMeta.sword and not cachedSwordSlot then
@@ -8620,28 +8633,63 @@ run(function()
 		return store.inventory.hotbarSlot == slot
 	end
 
-	local function clickBow()
-		if type(mouse1click) == 'function' then
-			return pcall(mouse1click)
+	-- Fires the bow straight through the game's projectile remote, aimed at the target.
+	-- This is the same way the other modules in this file shoot, and it does not need the
+	-- executor's mouse1click / mouse1press (which is missing or inert on some executors,
+	-- and made the old version equip the bow and then do nothing).
+	local function shootAtTarget(bow, target)
+		local root = entitylib.isAlive and entitylib.character.RootPart
+		local targetRoot = target and target.RootPart
+		if not root or not targetRoot or not targetRoot.Parent or not bow.meta then
+			return false
 		end
-		if type(mouse1press) == 'function' and type(mouse1release) == 'function' then
-			local pressed = pcall(mouse1press)
-			if not pressed then return false end
-			task.wait()
-			return pcall(mouse1release)
+		if not projectileRemote then
+			local ok, remote = pcall(function()
+				return bedwars.Client:Get(remotes.FireProjectile).instance
+			end)
+			if not ok or not remote then
+				return false
+			end
+			projectileRemote = remote
 		end
-		return false
+
+		rayCheck.FilterDescendantsInstances = {workspace:FindFirstChild('Map')}
+		local origin = root.Position + Vector3.new(0, 1.5, 0)
+		local speed = bow.meta.launchVelocity or 100
+		local gravity = bow.meta.gravitationalAcceleration or 196.2
+		local aim = prediction.SolveTrajectory(origin, speed, gravity, targetRoot.Position, targetRoot.AssemblyLinearVelocity, workspace.Gravity, target.HipHeight or 2, target.Jumping and 42.6 or nil, rayCheck)
+		if not aim then
+			return false
+		end
+
+		local velocity = CFrame.lookAt(origin, aim).LookVector * speed
+		pcall(function()
+			bedwars.ProjectileController:createLocalProjectile(bow.meta, bow.proj, bow.proj, origin, nil, velocity, {drawDurationSeconds = 1})
+		end)
+		return (pcall(function()
+			projectileRemote:InvokeServer(bow.tool, bow.proj, bow.proj, origin, root.Position, velocity, httpService:GenerateGUID(true), {drawDurationSeconds = 1, shotId = httpService:GenerateGUID(false)}, workspace:GetServerTimeNow() - 0.045)
+		end))
 	end
 
-	local function fireBows(switchDelay, returnToSword)
+	local function fireBows(switchDelay, returnToSword, target)
 		_G.autoShootLock = true
 		local originalSlot = store.inventory.hotbarSlot
-		local ok = xpcall(function()
-			for _, bowSlot in getBows() do
-				if switchToSlot(bowSlot) then
-					task.wait(switchDelay)
-					clickBow()
-					task.wait(0.05)
+		-- Copy the list: the inventory cache can be rebuilt while this yields.
+		local bows = table.clone(getBows())
+		local ok, err = xpcall(function()
+			for _, bow in bows do
+				if not entitylib.isAlive then break end
+				-- Only equip a bow when there is something to shoot at and it is ready again.
+				if target and target.RootPart and bow.meta and (nextShotAt[bow.tool] or 0) <= tick() then
+					if switchToSlot(bow.slot) then
+						-- Give the equip a moment to register before firing (the original
+						-- projectile aura waits 0.1s here too).
+						task.wait(math.max(switchDelay, 0.1))
+						if shootAtTarget(bow, target) then
+							nextShotAt[bow.tool] = tick() + bow.cooldown
+						end
+						task.wait(0.05)
+					end
 				end
 			end
 
@@ -8649,6 +8697,9 @@ run(function()
 			switchToSlot(restoreSlot or originalSlot)
 		end, debug.traceback)
 		_G.autoShootLock = false
+		if not ok then
+			warn('[AutoShoot] ' .. tostring(err))
+		end
 		return ok
 	end
 	
@@ -8664,7 +8715,7 @@ run(function()
 		lastTargetCheck = now
 		
 		if not entitylib.isAlive then 
-			lastTargetResult = false
+			lastTargetResult = false; lastTargetEntity = nil
 			return false 
 		end
 		
@@ -8701,7 +8752,7 @@ run(function()
 			
 			local distance = math.sqrt(distanceSquared)
 			if distance < 0.01 then 
-				lastTargetResult = true
+				lastTargetResult = true; lastTargetEntity = entity
 				return true 
 			end
 			
@@ -8712,15 +8763,25 @@ run(function()
 			local angle = math_acos(math.max(-1, math.min(1, dot)))
 			
 			if angle <= fovRad then
-				lastTargetResult = true
+				lastTargetResult = true; lastTargetEntity = entity
 				return true
 			end
 		end
 		
-		lastTargetResult = false
+		lastTargetResult = false; lastTargetEntity = nil
 		return false
 	end
 	
+	local function getTarget()
+		if KillauraTargetCheck.Enabled then
+			return store.KillauraTarget
+		end
+		if hasValidTarget() then
+			return lastTargetEntity
+		end
+		return nil
+	end
+
 	local AutoShoot = vape.Categories.Utility:CreateModule({
 		Name = 'AutoShoot',
 		Function = function(callback)
@@ -8756,7 +8817,7 @@ run(function()
 							local bows = getBows()
 							if #bows > 0 then
 								task.wait(AutoShootWaitDelay.Value)
-								fireBows(0.05, false)
+								fireBows(0.05, false, getTarget())
 							end
 						end)
 					end
@@ -8792,7 +8853,7 @@ run(function()
 								
 								if #bows > 0 then
 									lastAutoShootTime = currentTime
-									fireBows(AutoShootSwitchSpeed.Value, true)
+									fireBows(AutoShootSwitchSpeed.Value, true, getTarget())
 								end
 							end
 						end
@@ -8804,6 +8865,8 @@ run(function()
 					bedwars.ProjectileController.createLocalProjectile = old
 				end
 				_G.autoShootLock = false
+				table.clear(nextShotAt)
+				lastTargetEntity = nil
 				
 				table.clear(cachedBows)
 				cachedSwordSlot = nil
