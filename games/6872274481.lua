@@ -25561,10 +25561,12 @@ run(function()
 	local TakeLoot
 	local PlayAgain
 	local home
+	local lastSafe
 	local moveDir = Vector3.zero
 	local nextTurn = 0
 	local nextJump = 0
-	local chestCooldown = {}
+	local chestVisited = {}
+	local busy = false
 
 	local rayParams = RaycastParams.new()
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -25577,63 +25579,136 @@ run(function()
 		end
 	end
 
-	-- Ground under a point a few studs ahead? No ground means void or a drop.
-	local function hasGround(root, dir, ahead)
-		local origin = root.Position + dir * ahead
-		rayParams.FilterDescendantsInstances = {lplr.Character, gameCamera}
-		return workspace:Raycast(origin, Vector3.new(0, -30, 0), rayParams) ~= nil
+	-- Rays ignore every character and the camera, so a player standing nearby never counts as ground.
+	local function refreshFilter()
+		local ignore = {gameCamera}
+		for _, plr in playersService:GetPlayers() do
+			if plr.Character then
+				table.insert(ignore, plr.Character)
+			end
+		end
+		rayParams.FilterDescendantsInstances = ignore
 	end
 
-	local function isSafe(root, dir)
-		return hasGround(root, dir, 2) and hasGround(root, dir, 4) and hasGround(root, dir, 6)
+	-- Solid ground at most 6 studs below a point. Anything deeper is a drop, so it counts as void.
+	local function groundAt(pos)
+		return workspace:Raycast(pos, Vector3.new(0, -9, 0), rayParams) ~= nil
 	end
 
-	-- Pick a random direction that has ground ahead, leaning back toward home when too far out.
+	-- Ground under every point along a straight line, checked every 1.5 studs.
+	local function lineSafe(fromPos, toPos)
+		local flat = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
+		local dist = flat.Magnitude
+		if dist < 0.1 then
+			return groundAt(fromPos)
+		end
+		local dir = flat.Unit
+		for step = 1.5, dist, 1.5 do
+			if not groundAt(fromPos + dir * step) then
+				return false
+			end
+		end
+		return groundAt(fromPos + dir * dist)
+	end
+
+	local function isSafe(root, dir, ahead)
+		return lineSafe(root.Position, root.Position + dir * ahead)
+	end
+
+	-- Random direction with ground for the next 8 studs, leaning back toward home when too far out.
 	local function pickDirection(root)
 		local flatHome = home and Vector3.new(home.X - root.Position.X, 0, home.Z - root.Position.Z)
-		if flatHome and flatHome.Magnitude > Radius.Value and isSafe(root, flatHome.Unit) then
+		if flatHome and flatHome.Magnitude > Radius.Value and isSafe(root, flatHome.Unit, 8) then
 			return flatHome.Unit
 		end
-		for _ = 1, 16 do
+		for _ = 1, 20 do
 			local angle = math.random() * math.pi * 2
 			local dir = Vector3.new(math.cos(angle), 0, math.sin(angle))
-			if isSafe(root, dir) then
+			if isSafe(root, dir, 8) then
 				return dir
 			end
 		end
 		return Vector3.zero
 	end
 
-	local function openNearbyChests(chests, root)
+	-- Nearest chest not visited lately that we can walk to in a straight line without crossing void.
+	local function findChest(chests, root)
+		local best, bestDist = nil, 60
 		for _, chestPart in chests do
-			if (chestPart.Position - root.Position).Magnitude <= 18 and (chestCooldown[chestPart] or 0) < tick() then
-				local folder = chestPart:FindFirstChild('ChestFolderValue')
-				local chest = folder and folder.Value
-				if chest then
-					chestCooldown[chestPart] = tick() + 6
-					pcall(function()
-						bedwars.Client:GetNamespace('Inventory'):Get('SetObservedChest'):SendToServer(chest)
-					end)
-					-- Skywars: also take everything out, the same way ChestSteal does.
-					if TakeLoot.Enabled and tostring(store.queueType):find('skywars') then
-						for _, item in chest:GetChildren() do
-							if item:IsA('Accessory') then
-								task.spawn(function()
-									pcall(function()
-										bedwars.Client:GetNamespace('Inventory'):Get('ChestGetItem'):CallServer(chest, item)
-									end)
-								end)
-							end
-						end
+			if chestPart.Parent and (chestVisited[chestPart] or 0) < tick() then
+				local dist = (chestPart.Position - root.Position).Magnitude
+				if dist < bestDist and math.abs(chestPart.Position.Y - root.Position.Y) < 6 then
+					if lineSafe(root.Position, chestPart.Position) then
+						best, bestDist = chestPart, dist
+					else
+						chestVisited[chestPart] = tick() + 15
 					end
-					task.delay(0.5, function()
-						pcall(function()
-							bedwars.Client:GetNamespace('Inventory'):Get('SetObservedChest'):SendToServer(nil)
-						end)
-					end)
 				end
 			end
 		end
+		return best
+	end
+
+	-- Walk up to a chest, open it with its own "Open" prompt like pressing E, take the loot in Skywars, close it.
+	local function visitChest(chestPart, humanoid, root)
+		busy = true
+		chestVisited[chestPart] = tick() + 20
+		local started = tick()
+		repeat
+			local toChest = Vector3.new(chestPart.Position.X - root.Position.X, 0, chestPart.Position.Z - root.Position.Z)
+			if toChest.Magnitude <= 4.5 then
+				break
+			end
+			local stepTo = root.Position + toChest.Unit * math.min(toChest.Magnitude - 3, 4)
+			if not lineSafe(root.Position, stepTo) then
+				busy = false
+				return
+			end
+			humanoid:MoveTo(stepTo)
+			task.wait(0.1)
+		until not AutoXP.Enabled or not entitylib.isAlive or tick() - started > 8
+		humanoid:MoveTo(root.Position)
+		if not AutoXP.Enabled or not entitylib.isAlive or (chestPart.Position - root.Position).Magnitude > 7 then
+			busy = false
+			return
+		end
+
+		local prompt = chestPart:FindFirstChildWhichIsA('ProximityPrompt', true)
+		if prompt then
+			if fireproximityprompt then
+				pcall(fireproximityprompt, prompt)
+			else
+				pcall(function()
+					prompt:InputHoldBegin()
+					task.wait()
+					prompt:InputHoldEnd()
+				end)
+			end
+		end
+		task.wait(0.4)
+
+		local folder = chestPart:FindFirstChild('ChestFolderValue')
+		local chest = folder and folder.Value
+		if chest and TakeLoot.Enabled and tostring(store.queueType):find('skywars') then
+			for _, item in chest:GetChildren() do
+				if item:IsA('Accessory') then
+					pcall(function()
+						bedwars.Client:GetNamespace('Inventory'):Get('ChestGetItem'):CallServer(chest, item)
+					end)
+					task.wait(0.15)
+				end
+			end
+		end
+		task.wait(0.3)
+		pcall(function()
+			if bedwars.AppController:isAppOpen('ChestApp') then
+				bedwars.AppController:closeApp('ChestApp')
+			end
+		end)
+		pcall(function()
+			bedwars.Client:GetNamespace('Inventory'):Get('SetObservedChest'):SendToServer(nil)
+		end)
+		busy = false
 	end
 
 	local function stopMoving()
@@ -25648,12 +25723,12 @@ run(function()
 		Function = function(callback)
 			if callback then
 				local chests = collection('chest', AutoXP)
-				table.clear(chestCooldown)
-				home = nil
+				table.clear(chestVisited)
+				home, lastSafe, busy = nil, nil, false
 
 				-- New life: remember where we spawned as the area to stay around.
 				AutoXP:Clean(lplr.CharacterAdded:Connect(function()
-					home = nil
+					home, lastSafe, busy = nil, nil, false
 					nextTurn = 0
 				end))
 
@@ -25670,42 +25745,44 @@ run(function()
 					end
 				end))
 
-				-- Already finished or sitting in a lobby when turned on: queue right away.
 				if PlayAgain.Enabled and store.matchState == 2 then
 					task.delay(1, joinQueue)
 				end
 
 				repeat
-					if entitylib.isAlive and store.matchState == 1 then
+					if entitylib.isAlive and store.matchState == 1 and not busy then
 						local root = entitylib.character.RootPart
 						local humanoid = entitylib.character.Humanoid
+						local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
+						refreshFilter()
 						if not home then
 							home = root.Position
 						end
-
-						-- New direction every 2-4s, or right away when the way ahead loses ground.
-						if tick() >= nextTurn or (moveDir ~= Vector3.zero and not isSafe(root, moveDir)) then
-							moveDir = pickDirection(root)
-							nextTurn = tick() + 2 + math.random() * 2
+						if grounded and groundAt(root.Position) then
+							lastSafe = root.Position
 						end
-						-- MoveTo (a walk target, like click-to-move) is not reset by the game's keyboard controls every frame the way Move is.
-						if moveDir ~= Vector3.zero then
-							humanoid:MoveTo(root.Position + moveDir * 8)
+
+						local chestPart = OpenChests.Enabled and grounded and findChest(chests, root)
+						if chestPart then
+							task.spawn(visitChest, chestPart, humanoid, root)
 						else
-							humanoid:MoveTo(root.Position)
-						end
-
-						-- Only jump when landing ahead is safe, so a jump never carries us off an edge.
-						if SpamJump.Enabled and tick() >= nextJump and (moveDir == Vector3.zero or isSafe(root, moveDir)) then
-							-- Forcing the state works where humanoid.Jump gets reset by the controls every frame.
-							if humanoid.FloorMaterial ~= Enum.Material.Air then
-								humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+							-- New direction every 2-4s, or right away when the next 8 studs lose ground.
+							if tick() >= nextTurn or (moveDir ~= Vector3.zero and not isSafe(root, moveDir, 8)) then
+								moveDir = pickDirection(root)
+								nextTurn = tick() + 2 + math.random() * 2
 							end
-							nextJump = tick() + 0.4 + math.random() * 0.3
-						end
+							-- MoveTo (a walk target, like click-to-move) is not reset by the game's controls every frame the way Move is.
+							if moveDir ~= Vector3.zero then
+								humanoid:MoveTo(root.Position + moveDir * 4)
+							elseif lastSafe then
+								humanoid:MoveTo(lastSafe)
+							end
 
-						if OpenChests.Enabled then
-							openNearbyChests(chests, root)
+							-- A jump carries about 12 studs, so only jump when all of that has ground under it.
+							if SpamJump.Enabled and grounded and tick() >= nextJump and (moveDir == Vector3.zero or isSafe(root, moveDir, 12)) then
+								humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+								nextJump = tick() + 0.4 + math.random() * 0.3
+							end
 						end
 					end
 					task.wait(0.1)
@@ -25715,7 +25792,7 @@ run(function()
 				stopMoving()
 			end
 		end,
-		Tooltip = 'AFK XP farm: walks around without falling in the void, spam jumps, opens chests and plays again.'
+		Tooltip = 'AFK XP farm: walks around without falling in the void, spam jumps, walks up to chests and opens them, plays again.'
 	})
 	Radius = AutoXP:CreateSlider({
 		Name = 'Roam radius',
