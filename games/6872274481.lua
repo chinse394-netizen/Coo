@@ -25558,6 +25558,7 @@ run(function()
 	local Radius
 	local SpamJump
 	local OpenChests
+	local TakeLoot
 	local PlayAgain
 	local home
 	local moveDir = Vector3.zero
@@ -25613,6 +25614,18 @@ run(function()
 					pcall(function()
 						bedwars.Client:GetNamespace('Inventory'):Get('SetObservedChest'):SendToServer(chest)
 					end)
+					-- Skywars: also take everything out, the same way ChestSteal does.
+					if TakeLoot.Enabled and tostring(store.queueType):find('skywars') then
+						for _, item in chest:GetChildren() do
+							if item:IsA('Accessory') then
+								task.spawn(function()
+									pcall(function()
+										bedwars.Client:GetNamespace('Inventory'):Get('ChestGetItem'):CallServer(chest, item)
+									end)
+								end)
+							end
+						end
+					end
 					task.delay(0.5, function()
 						pcall(function()
 							bedwars.Client:GetNamespace('Inventory'):Get('SetObservedChest'):SendToServer(nil)
@@ -25720,6 +25733,11 @@ run(function()
 	OpenChests = AutoXP:CreateToggle({
 		Name = 'Open chests',
 		Default = true
+	})
+	TakeLoot = AutoXP:CreateToggle({
+		Name = 'Take loot (Skywars)',
+		Default = true,
+		Tooltip = 'In Skywars, takes everything out of chests it opens.'
 	})
 	PlayAgain = AutoXP:CreateToggle({
 		Name = 'Play again',
