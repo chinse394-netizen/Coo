@@ -25899,7 +25899,11 @@ run(function()
 	local shooting = false
 	local towerUntil = 0
 	local centerPos
+	local centerLocked = false
 	local middleDone = false
+	local wantHold
+	local stuckPos
+	local stuckSince = 0
 	local pearlThrown = false
 	local lastHealth = 100
 	local nextActive = 0
@@ -25916,6 +25920,8 @@ run(function()
 
 	local rayParams = RaycastParams.new()
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	local overlapParams = OverlapParams.new()
+	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
 
 	local projectileRemote
 	task.spawn(function()
@@ -26008,6 +26014,7 @@ run(function()
 			table.insert(ignore, proj)
 		end
 		rayParams.FilterDescendantsInstances = ignore
+		overlapParams.FilterDescendantsInstances = ignore
 	end
 
 	local function groundAt(pos, depth)
@@ -26066,23 +26073,74 @@ run(function()
 		end
 	end
 
-	local function hasAdjacent(cell)
-		for _, offset in ADJACENT do
-			if getPlacedBlock(cell + offset) then
+	-- A grid cell counts as solid if it has a placed block or any solid map part in it
+	local function solidAt(cell)
+		if getPlacedBlock(cell) then
+			return true
+		end
+		for _, part in workspace:GetPartBoundsInBox(CFrame.new(cell), Vector3.new(2.6, 2.6, 2.6), overlapParams) do
+			if part.CanCollide and part.Transparency < 1 then
 				return true
 			end
 		end
 		return false
 	end
 
+	local function hasAdjacent(cell)
+		for _, offset in ADJACENT do
+			if solidAt(cell + offset) then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Hold an item: pick its hotbar slot like pressing the number key, or equip it directly if it isn't on the hotbar
+	local function holdItem(item)
+		if not item or not item.tool then
+			return false
+		end
+		local slot = getHotbar(item.tool)
+		if slot then
+			if store.inventory.hotbarSlot ~= slot then
+				bedwars.Store:dispatch({
+					type = 'InventorySelectHotbarSlot',
+					slot = slot
+				})
+			end
+		elseif not store.hand or store.hand.tool ~= item.tool then
+			switchItem(item.tool, 0)
+		end
+		return true
+	end
+
+	local function holdSword()
+		local sword = getSword()
+		if sword then
+			holdItem(sword)
+		end
+	end
+
+	local function holdBlock()
+		local blockType = getBlockType()
+		local item = blockType and getItem(blockType)
+		if item then
+			holdItem(item)
+		end
+	end
+
 	-- Place one block in a grid cell. Only works next to an existing block, like a real player.
 	local function placeCell(cell)
-		if getPlacedBlock(cell) then
+		if solidAt(cell) then
 			return true
 		end
 		local blockType = getBlockType()
 		if not blockType or not hasAdjacent(cell) then
 			return false
+		end
+		wantHold = 'block'
+		if not shooting then
+			holdBlock()
 		end
 		task.spawn(bedwars.placeBlock, cell, blockType)
 		return true
@@ -26097,7 +26155,7 @@ run(function()
 	local function bridgeStep(humanoid, root, dir)
 		local snap = math.abs(dir.X) >= math.abs(dir.Z) and Vector3.new(math.sign(dir.X), 0, 0) or Vector3.new(0, 0, math.sign(dir.Z))
 		local under = feetCell(root)
-		if not getPlacedBlock(under) and not groundAt(root.Position, 6) then
+		if not solidAt(under) and not groundAt(root.Position, 6) then
 			placeCell(under)
 			humanoid:MoveTo(root.Position)
 			return true
@@ -26109,8 +26167,8 @@ run(function()
 			return false
 		end
 		placeCell(second)
-		if getPlacedBlock(first) then
-			local goal = getPlacedBlock(second) and second or first
+		if solidAt(first) then
+			local goal = solidAt(second) and second or first
 			humanoid:MoveTo(Vector3.new(goal.X, root.Position.Y, goal.Z))
 		else
 			humanoid:MoveTo(root.Position)
@@ -26122,7 +26180,7 @@ run(function()
 	local function clutchPlace(root)
 		local under = feetCell(root)
 		for _, cell in {under, under - Vector3.new(0, 3, 0)} do
-			if getPlacedBlock(cell) or placeCell(cell) then
+			if solidAt(cell) or placeCell(cell) then
 				return true
 			end
 		end
@@ -26415,7 +26473,9 @@ run(function()
 		local nextPos = root.Position + dir * step
 		local blocks = countBlocks()
 
+		local walking = false
 		if dist <= 0.1 or lineSafe(root.Position, nextPos) then
+			walking = true
 			stepTo(humanoid, root, nextPos)
 		elseif Bridge.Enabled and blocks > 0 then
 			if not bridgeStep(humanoid, root, dir) then
@@ -26424,6 +26484,17 @@ run(function()
 		else
 			stopMoving()
 			return false
+		end
+
+		-- Stuck against a wall for a second while walking on ground: jump and tower up over it
+		if not walking or not stuckPos or (root.Position - stuckPos).Magnitude > 1 then
+			stuckPos, stuckSince = root.Position, tick()
+		elseif tick() - stuckSince > 1 and humanoid.FloorMaterial ~= Enum.Material.Air then
+			stuckSince = tick()
+			if Bridge.Enabled and blocks > 0 then
+				towerUntil = tick() + 0.7
+			end
+			jump(humanoid)
 		end
 
 		-- Goal is higher: jump, and tower up (block under us at the top of the jump) if we're right under it
@@ -26464,8 +26535,9 @@ run(function()
 			pcall(function()
 				local root = entitylib.character.RootPart
 				local isCrossbow = bow.item.itemType:find('crossbow') ~= nil
-				switchItem(bow.item.tool, 0)
-				task.wait(isCrossbow and 0.1 or 0.25)
+				holdItem(bow.item)
+				-- Hold it out and draw like a player would before letting go
+				task.wait(isCrossbow and 0.2 or 0.7)
 				if not entitylib.isAlive or not ent.RootPart or not ent.RootPart.Parent then
 					return
 				end
@@ -26482,9 +26554,8 @@ run(function()
 				end
 				nextShot = tick() + (isCrossbow and 1.4 or 1.1)
 			end)
-			local sword = getSword()
-			if sword and entitylib.isAlive then
-				switchItem(sword.tool, 0)
+			if entitylib.isAlive then
+				holdSword()
 			end
 			shooting = false
 		end)
@@ -26501,7 +26572,7 @@ run(function()
 		if not calc then
 			return false
 		end
-		switchItem(pearl.tool, 0)
+		holdItem(pearl)
 		local dir = CFrame.lookAt(pos, calc).LookVector * meta.launchVelocity
 		pcall(function()
 			bedwars.ProjectileController:createLocalProjectile(meta, 'telepearl', 'telepearl', pos, nil, dir, {drawDurationSeconds = 1})
@@ -26509,10 +26580,7 @@ run(function()
 		task.spawn(function()
 			projectileRemote:InvokeServer(pearl.tool, 'telepearl', 'telepearl', pos, pos, dir, httpService:GenerateGUID(true), {drawDurationSeconds = 1, shotId = httpService:GenerateGUID(false)}, workspace:GetServerTimeNow() - 0.045)
 		end)
-		local sword = getSword()
-		if sword then
-			task.delay(0.1, switchItem, sword.tool, 0)
-		end
+		task.delay(0.15, holdSword)
 		return true
 	end
 
@@ -26550,7 +26618,7 @@ run(function()
 			if chestPart.Parent and (chestVisited[chestPart] or 0) < tick() then
 				local dist = (chestPart.Position - root.Position).Magnitude
 				if dist < bestDist and math.abs(chestPart.Position.Y - root.Position.Y) < 8 then
-					if lineSafe(root.Position, chestPart.Position) or (Bridge.Enabled and dist < 30 and countBlocks() >= dist / 3 + 2) then
+					if lineSafe(root.Position, chestPart.Position) then
 						best, bestDist = chestPart, dist
 					end
 				end
@@ -26588,27 +26656,19 @@ run(function()
 					end)
 				end
 			end
-			task.wait(0.15)
+			task.wait(0.3)
 			local folder = chestPart:FindFirstChild('ChestFolderValue')
 			local chest = folder and folder.Value
 			if chest then
-				-- Take every item at once instead of one by one
-				local pending = 0
+				-- Take items one by one at a normal pace
 				for _, item in chest:GetChildren() do
-					if item:IsA('Accessory') then
-						pending += 1
-						task.spawn(function()
-							pcall(function()
-								bedwars.Client:GetNamespace('Inventory'):Get('ChestGetItem'):CallServer(chest, item)
-							end)
-							pending -= 1
+					if item:IsA('Accessory') and AutoWin.Enabled then
+						pcall(function()
+							bedwars.Client:GetNamespace('Inventory'):Get('ChestGetItem'):CallServer(chest, item)
 						end)
+						task.wait(0.15)
 					end
 				end
-				local waitUntil = tick() + 1
-				repeat
-					task.wait()
-				until pending <= 0 or tick() > waitUntil
 			end
 			pcall(function()
 				if bedwars.AppController:isAppOpen('ChestApp') then
@@ -26756,11 +26816,38 @@ run(function()
 		local root = char.RootPart
 		local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
 		refreshFilter()
+		wantHold = nil
+
+		-- Keep sprinting (the game turns it off on spawn and when the match starts)
+		if not bedwars.SprintController.sprinting then
+			pcall(function()
+				bedwars.SprintController:startSprinting()
+			end)
+		end
+
+		-- Map middle = average of where every player is during the first seconds (islands sit in a ring around it)
+		if not centerLocked then
+			local sum, count = Vector3.zero, 0
+			for _, ent in entitylib.List do
+				if ent.RootPart then
+					sum += ent.RootPart.Position
+					count += 1
+				end
+			end
+			sum += root.Position
+			count += 1
+			if count >= 3 then
+				centerPos = sum / count
+				if tick() - matchStart > 3 then
+					centerLocked = true
+				end
+			end
+		end
 
 		-- Tower: at the top of a jump, drop a block under our feet
 		if tick() < towerUntil and not grounded and root.AssemblyLinearVelocity.Y < 8 then
 			local under = feetCell(root)
-			if not getPlacedBlock(under) then
+			if not solidAt(under) then
 				placeCell(under)
 			end
 		end
@@ -26790,6 +26877,15 @@ run(function()
 		local p = target and target.Player and profiles[target.Player]
 		if p then
 			lastTargetPos = p.pos
+		end
+
+		-- Sword out whenever someone is close and we're not placing blocks or shooting
+		if p and p.dist < 25 and not shooting then
+			task.defer(function()
+				if wantHold ~= 'block' and not shooting and entitylib.isAlive then
+					holdSword()
+				end
+			end)
 		end
 
 		-- 1. Clutch
@@ -26868,21 +26964,11 @@ run(function()
 
 		-- 9. Skywars: bridge to the middle once our island is looted
 		if isSkywars() and not middleDone then
-			if not centerPos then
-				local sum, count = Vector3.zero, 0
-				for _, chestPart in chests do
-					if chestPart.Parent then
-						sum += chestPart.Position
-						count += 1
-					end
-				end
-				centerPos = count > 0 and sum / count or nil
-			end
 			if centerPos then
 				local flat = Vector3.new(centerPos.X - root.Position.X, 0, centerPos.Z - root.Position.Z).Magnitude
 				if flat < 12 then
 					middleDone = true
-				elseif lineSafe(root.Position, centerPos) or countBlocks() >= flat / 3 + 2 then
+				elseif lineSafe(root.Position, centerPos) or countBlocks() >= math.min(flat / 3 + 2, 12) then
 					state = 'To middle'
 					if travelTo(humanoid, root, Vector3.new(centerPos.X, root.Position.Y, centerPos.Z), 8) then
 						return
@@ -26917,7 +27003,7 @@ run(function()
 				table.clear(profiles)
 				table.clear(projectiles)
 				target, lastSafe, busy, shooting = nil, nil, false, false
-				centerPos, middleDone = nil, false
+				centerPos, middleDone, centerLocked = nil, false, false
 				matchStart = store.matchState == 1 and tick() - 30 or tick()
 				nextActive = 0
 				if not infoGui then
@@ -26973,7 +27059,7 @@ run(function()
 					if store.matchState == 1 and not wasRunning then
 						matchStart = tick()
 						table.clear(chestVisited)
-						centerPos, middleDone = nil, false
+						centerPos, middleDone, centerLocked = nil, false, false
 					end
 					wasRunning = store.matchState == 1
 
