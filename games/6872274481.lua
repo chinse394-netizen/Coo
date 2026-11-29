@@ -25552,3 +25552,169 @@ run(function()
 		end,
 	})
 end)
+
+run(function()
+	local AutoXP
+	local Radius
+	local SpamJump
+	local OpenChests
+	local PlayAgain
+	local home
+	local moveDir = Vector3.zero
+	local nextTurn = 0
+	local nextJump = 0
+	local chestCooldown = {}
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	-- Same queue logic as AutoPlay: only the party leader queues, and only when not already queued.
+	local function joinQueue()
+		local state = bedwars.Store:getState()
+		if not state.Game.customMatch and state.Party.leader.userId == lplr.UserId and state.Party.queueState == 0 then
+			bedwars.QueueController:joinQueue(store.queueType)
+		end
+	end
+
+	-- Ground under a point a few studs ahead? No ground means void or a drop.
+	local function hasGround(root, dir, ahead)
+		local origin = root.Position + dir * ahead
+		rayParams.FilterDescendantsInstances = {lplr.Character, gameCamera}
+		return workspace:Raycast(origin, Vector3.new(0, -30, 0), rayParams) ~= nil
+	end
+
+	local function isSafe(root, dir)
+		return hasGround(root, dir, 2) and hasGround(root, dir, 4) and hasGround(root, dir, 6)
+	end
+
+	-- Pick a random direction that has ground ahead, leaning back toward home when too far out.
+	local function pickDirection(root)
+		local flatHome = home and Vector3.new(home.X - root.Position.X, 0, home.Z - root.Position.Z)
+		if flatHome and flatHome.Magnitude > Radius.Value and isSafe(root, flatHome.Unit) then
+			return flatHome.Unit
+		end
+		for _ = 1, 16 do
+			local angle = math.random() * math.pi * 2
+			local dir = Vector3.new(math.cos(angle), 0, math.sin(angle))
+			if isSafe(root, dir) then
+				return dir
+			end
+		end
+		return Vector3.zero
+	end
+
+	local function openNearbyChests(chests, root)
+		for _, chestPart in chests do
+			if (chestPart.Position - root.Position).Magnitude <= 18 and (chestCooldown[chestPart] or 0) < tick() then
+				local folder = chestPart:FindFirstChild('ChestFolderValue')
+				local chest = folder and folder.Value
+				if chest then
+					chestCooldown[chestPart] = tick() + 6
+					pcall(function()
+						bedwars.Client:GetNamespace('Inventory'):Get('SetObservedChest'):SendToServer(chest)
+					end)
+					task.delay(0.5, function()
+						pcall(function()
+							bedwars.Client:GetNamespace('Inventory'):Get('SetObservedChest'):SendToServer(nil)
+						end)
+					end)
+				end
+			end
+		end
+	end
+
+	local function stopMoving()
+		moveDir = Vector3.zero
+		if entitylib.isAlive and entitylib.character.Humanoid then
+			entitylib.character.Humanoid:Move(Vector3.zero, false)
+		end
+	end
+
+	AutoXP = vape.Categories.Utility:CreateModule({
+		Name = 'AutoXP',
+		Function = function(callback)
+			if callback then
+				local chests = collection('chest', AutoXP)
+				table.clear(chestCooldown)
+				home = nil
+
+				-- New life: remember where we spawned as the area to stay around.
+				AutoXP:Clean(lplr.CharacterAdded:Connect(function()
+					home = nil
+					nextTurn = 0
+				end))
+
+				AutoXP:Clean(vapeEvents.MatchEndEvent.Event:Connect(function()
+					stopMoving()
+					if PlayAgain.Enabled then
+						task.delay(3, joinQueue)
+					end
+				end))
+
+				AutoXP:Clean(vapeEvents.EntityDeathEvent.Event:Connect(function(deathTable)
+					if PlayAgain.Enabled and deathTable.finalKill and deathTable.entityInstance == lplr.Character and store.matchState ~= 2 then
+						task.delay(2, joinQueue)
+					end
+				end))
+
+				-- Already finished or sitting in a lobby when turned on: queue right away.
+				if PlayAgain.Enabled and store.matchState == 2 then
+					task.delay(1, joinQueue)
+				end
+
+				repeat
+					if entitylib.isAlive and store.matchState == 1 then
+						local root = entitylib.character.RootPart
+						local humanoid = entitylib.character.Humanoid
+						if not home then
+							home = root.Position
+						end
+
+						-- New direction every 2-4s, or right away when the way ahead loses ground.
+						if tick() >= nextTurn or (moveDir ~= Vector3.zero and not isSafe(root, moveDir)) then
+							moveDir = pickDirection(root)
+							nextTurn = tick() + 2 + math.random() * 2
+						end
+						humanoid:Move(moveDir, false)
+
+						-- Only jump when landing ahead is safe, so a jump never carries us off an edge.
+						if SpamJump.Enabled and tick() >= nextJump and (moveDir == Vector3.zero or isSafe(root, moveDir)) then
+							humanoid.Jump = true
+							nextJump = tick() + 0.4 + math.random() * 0.3
+						end
+
+						if OpenChests.Enabled then
+							openNearbyChests(chests, root)
+						end
+					end
+					task.wait(0.1)
+				until not AutoXP.Enabled
+				stopMoving()
+			else
+				stopMoving()
+			end
+		end,
+		Tooltip = 'AFK XP farm: walks around without falling in the void, spam jumps, opens chests and plays again.'
+	})
+	Radius = AutoXP:CreateSlider({
+		Name = 'Roam radius',
+		Min = 5,
+		Max = 60,
+		Default = 20,
+		Suffix = function(val)
+			return val == 1 and 'stud' or 'studs'
+		end
+	})
+	SpamJump = AutoXP:CreateToggle({
+		Name = 'Spam jump',
+		Default = true
+	})
+	OpenChests = AutoXP:CreateToggle({
+		Name = 'Open chests',
+		Default = true
+	})
+	PlayAgain = AutoXP:CreateToggle({
+		Name = 'Play again',
+		Default = true
+	})
+end)
