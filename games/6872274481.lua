@@ -9352,6 +9352,8 @@ run(function()
 	local MaxDistance
 	local Pause
 	local TryFirst
+	local PullOwned
+	local PullRange
 
 	-- Drops this close are already picked up by the game's own pickup check.
 	local NORMAL_REACH = 6
@@ -9438,9 +9440,21 @@ run(function()
 				end
 				nextTry[target] = now + 1
 
-				-- 1) Ask from where we are. If the server takes it, nobody ever sees a teleport.
+				-- 0) If this client already controls the drop's physics, bring the drop to us
+				--    instead of moving ourselves. Only drops we own can be moved this way.
 				local accepted = false
-				if TryFirst.Enabled then
+				if PullOwned.Enabled and targetDistance <= PullRange.Value and isnetworkowner and isnetworkowner(target) then
+					target.CFrame = CFrame.new(origin - Vector3.new(0, 3, 0))
+					task.wait(0.08)
+					if target.Parent then
+						accepted = requestPickup(target)
+					else
+						accepted = true
+					end
+				end
+
+				-- 1) Ask from where we are. If the server takes it, nobody ever sees a teleport.
+				if not accepted and TryFirst.Enabled then
 					accepted = requestPickup(target)
 					if accepted and targetDistance > bestAccepted then
 						bestAccepted = targetDistance
@@ -9494,6 +9508,20 @@ run(function()
 	Emeralds = BlinkPickup:CreateToggle({
 		Name = 'Emeralds',
 		Default = true
+	})
+	PullOwned = BlinkPickup:CreateToggle({
+		Name = 'Pull drops you control',
+		Default = true,
+		Tooltip = 'Moves the drop to you instead of moving you.\nOnly works on drops your client controls, which are\nusually the ones near you.'
+	})
+	PullRange = BlinkPickup:CreateSlider({
+		Name = 'Pull range',
+		Min = 5,
+		Max = 200,
+		Default = 25,
+		Suffix = function(val)
+			return val == 1 and 'stud' or 'studs'
+		end
 	})
 	TryFirst = BlinkPickup:CreateToggle({
 		Name = 'Ask without moving first',
