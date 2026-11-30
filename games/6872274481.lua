@@ -9354,6 +9354,7 @@ run(function()
 	local TryFirst
 	local PullOwned
 	local PullRange
+	local HoldCamera
 
 	-- Drops this close are already picked up by the game's own pickup check.
 	local NORMAL_REACH = 6
@@ -9469,12 +9470,50 @@ run(function()
 				if not accepted and target.Parent then
 					local home = root.CFrame
 					local velocity = root.AssemblyLinearVelocity
+					-- Hold the view where it is, so on this screen nothing seems to move.
+					local camType, camCFrame = gameCamera.CameraType, gameCamera.CFrame
+					local camHold
+					if HoldCamera.Enabled then
+						gameCamera.CameraType = Enum.CameraType.Scriptable
+						camHold = runService.RenderStepped:Connect(function()
+							gameCamera.CFrame = camCFrame
+						end)
+					end
 					pcall(function()
 						root.CFrame = CFrame.new(target.Position + Vector3.new(0, 2, 0)) * home.Rotation
 						root.AssemblyLinearVelocity = Vector3.zero
 						task.wait(BlinkDelay.Value)
-						accepted = requestPickup(target)
+						-- Everything piled at this spot is taken in the same hop (up to 5 at once,
+						-- the same most the game's own pickup sends together).
+						local batch = {target}
+						for _, v in items do
+							if #batch >= 5 then
+								break
+							end
+							if v ~= target and wanted(v) and (nextTry[v] or 0) <= tick() and (v.Position - target.Position).Magnitude <= NORMAL_REACH - 1 then
+								table.insert(batch, v)
+							end
+						end
+						local pending = #batch
+						for _, v in batch do
+							nextTry[v] = tick() + 1
+							task.spawn(function()
+								local got = requestPickup(v)
+								if v == target then
+									accepted = got
+								end
+								pending -= 1
+							end)
+						end
+						local deadline = tick() + 1.5
+						while pending > 0 and tick() < deadline do
+							task.wait()
+						end
 					end)
+					if camHold then
+						camHold:Disconnect()
+						gameCamera.CameraType = camType
+					end
 					if root.Parent then
 						root.CFrame = home
 						root.AssemblyLinearVelocity = velocity
@@ -9509,6 +9548,11 @@ run(function()
 		Name = 'Emeralds',
 		Default = true
 	})
+	HoldCamera = BlinkPickup:CreateToggle({
+		Name = 'Hold my camera',
+		Default = true,
+		Tooltip = 'Keeps your view still during the hop so you do not\nsee yourself move. Other players still see it.'
+	})
 	PullOwned = BlinkPickup:CreateToggle({
 		Name = 'Pull drops you control',
 		Default = true,
@@ -9530,7 +9574,7 @@ run(function()
 	})
 	BlinkDelay = BlinkPickup:CreateSlider({
 		Name = 'Hop time',
-		Min = 0.05,
+		Min = 0.03,
 		Max = 0.5,
 		Default = 0.12,
 		Decimal = 100,
