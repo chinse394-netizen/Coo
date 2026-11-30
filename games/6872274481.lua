@@ -9345,6 +9345,190 @@ run(function()
 end)
 	
 run(function()
+	local BlinkPickup
+	local Diamonds
+	local Emeralds
+	local BlinkDelay
+	local MaxDistance
+	local Pause
+	local TryFirst
+
+	-- Drops this close are already picked up by the game's own pickup check.
+	local NORMAL_REACH = 6
+	-- Seconds before asking again for a drop the server refused (full stack, too far...).
+	local REFUSED_RETRY = 4
+
+	-- Sends the same pickup request the game sends and waits for the server's answer.
+	local function requestPickup(item)
+		local remoteName = (type(remotes.PickupItem) == 'string' and remotes.PickupItem ~= '') and remotes.PickupItem or 'PickupItemDrop'
+		local done, accepted = false, false
+		local sent = pcall(function()
+			bedwars.Client:Get(remoteName):CallServerAsync({
+				itemDrop = item
+			}):andThen(function(suc)
+				accepted = suc and true or false
+				done = true
+			end, function()
+				done = true
+			end)
+		end)
+		if not sent then
+			return false
+		end
+		local deadline = tick() + 0.8
+		while not done and tick() < deadline do
+			task.wait()
+		end
+		return accepted
+	end
+
+	-- Same readiness rules the game's own pickup check uses.
+	local function wanted(item)
+		if not item.Parent then
+			return false
+		end
+		local name = item.Name
+		if not ((name == 'diamond' and Diamonds.Enabled) or (name == 'emerald' and Emeralds.Enabled)) then
+			return false
+		end
+		local ready = item:GetAttribute('PickupReadyTime')
+		if ready == nil or ready >= workspace:GetServerTimeNow() then
+			return false
+		end
+		if tick() - (item:GetAttribute('ClientDropTime') or 0) < 2 then
+			return false
+		end
+		return true
+	end
+
+	BlinkPickup = vape.Categories.Utility:CreateModule({
+		Name = 'BlinkPickup',
+		Function = function(callback)
+			if not callback then
+				return
+			end
+			local items = collection('ItemDrop', BlinkPickup)
+			local nextTry = setmetatable({}, {__mode = 'k'})
+			local refusedInARow = 0
+			local bestAccepted = 0
+
+			repeat
+				task.wait(Pause.Value)
+				if not entitylib.isAlive or entitylib.character.Humanoid.Health <= 0 then
+					continue
+				end
+				if lplr:GetAttribute('BlockItemPickup') == true then
+					continue
+				end
+
+				local root = entitylib.character.RootPart
+				local origin = root.Position
+				local now = tick()
+				local target, targetDistance = nil, math.huge
+				for _, v in items do
+					if (nextTry[v] or 0) <= now and wanted(v) then
+						local distance = (v.Position - origin).Magnitude
+						if distance > NORMAL_REACH and distance <= MaxDistance.Value and distance < targetDistance then
+							target, targetDistance = v, distance
+						end
+					end
+				end
+				if not target then
+					continue
+				end
+				nextTry[target] = now + 1
+
+				-- 1) Ask from where we are. If the server takes it, nobody ever sees a teleport.
+				local accepted = false
+				if TryFirst.Enabled then
+					accepted = requestPickup(target)
+					if accepted and targetDistance > bestAccepted then
+						bestAccepted = targetDistance
+						if targetDistance > 10 then
+							notif('BlinkPickup', string.format('The server accepted a pickup from %d studs away.', targetDistance), 4)
+						end
+					end
+				end
+
+				-- 2) Otherwise hop to it long enough for the server to see us there, ask, and
+				--    hop straight back. The server (and so other players) do see this hop.
+				if not accepted and target.Parent then
+					local home = root.CFrame
+					local velocity = root.AssemblyLinearVelocity
+					pcall(function()
+						root.CFrame = CFrame.new(target.Position + Vector3.new(0, 2, 0)) * home.Rotation
+						root.AssemblyLinearVelocity = Vector3.zero
+						task.wait(BlinkDelay.Value)
+						accepted = requestPickup(target)
+					end)
+					if root.Parent then
+						root.CFrame = home
+						root.AssemblyLinearVelocity = velocity
+					end
+				end
+
+				if accepted then
+					refusedInARow = 0
+					if bedwars.SoundList and bedwars.SoundManager then
+						pcall(function()
+							bedwars.SoundManager:playSound(bedwars.SoundList.PICKUP_ITEM_DROP)
+						end)
+					end
+				else
+					refusedInARow += 1
+					nextTry[target] = tick() + REFUSED_RETRY
+					if refusedInARow >= 3 then
+						refusedInARow = 0
+						notif('BlinkPickup', 'The server keeps refusing these pickups (full stack, or too far). Pausing for a moment.', 4, 'warning')
+						task.wait(3)
+					end
+				end
+			until not BlinkPickup.Enabled
+		end,
+		Tooltip = 'Collects far diamonds and emeralds: asks the server\nfrom where you stand, and hops to the drop if it says no.'
+	})
+	Diamonds = BlinkPickup:CreateToggle({
+		Name = 'Diamonds',
+		Default = true
+	})
+	Emeralds = BlinkPickup:CreateToggle({
+		Name = 'Emeralds',
+		Default = true
+	})
+	TryFirst = BlinkPickup:CreateToggle({
+		Name = 'Ask without moving first',
+		Default = true,
+		Tooltip = 'Try the pickup from where you are before hopping.\nShows how far the server really lets you reach.'
+	})
+	BlinkDelay = BlinkPickup:CreateSlider({
+		Name = 'Hop time',
+		Min = 0.05,
+		Max = 0.5,
+		Default = 0.12,
+		Decimal = 100,
+		Suffix = 's',
+		Tooltip = 'How long you stay at the drop before asking.\nToo short and the server has not seen you there yet.\nLonger is more visible to other players.'
+	})
+	MaxDistance = BlinkPickup:CreateSlider({
+		Name = 'Max distance',
+		Min = 20,
+		Max = 2000,
+		Default = 600,
+		Suffix = function(val)
+			return val == 1 and 'stud' or 'studs'
+		end
+	})
+	Pause = BlinkPickup:CreateSlider({
+		Name = 'Pause between',
+		Min = 0.1,
+		Max = 2,
+		Default = 0.3,
+		Decimal = 100,
+		Suffix = 's'
+	})
+end)
+	
+run(function()
 	local RavenTP
 	
 	RavenTP = vape.Categories.Utility:CreateModule({
