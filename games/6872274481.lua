@@ -9692,28 +9692,27 @@ run(function()
 		end
 		return false
 	end
+	-- Block to scaffold with: the held block, or (without Limit to items) wool first, then any block
 	local function getScaffoldBlock()
-	local inventory = InventoryUtil.GetInventory(CoreGui)
-	if not inventory or not inventory.items then
-		return nil
-	end
-
-	for _, item in pairs(inventory.items) do
-		if item and item.item and item.itemType then
-			local allowed = true
-
-			if LimitItem then
-				allowed = item.itemType == LimitItem
-			end
-
-			if allowed then
-				return item
+		if store.hand and store.hand.toolType == 'block' and store.hand.tool then
+			local held = getItem(store.hand.tool.Name)
+			return store.hand.tool.Name, held and held.amount or 0
+		end
+		if LimitItem and LimitItem.Enabled then
+			return nil, 0
+		end
+		local wool, amount = getWool()
+		if wool then
+			return wool, amount
+		end
+		for _, item in store.inventory.inventory.items do
+			local meta = bedwars.ItemMeta[item.itemType]
+			if meta and meta.block then
+				return item.itemType, item.amount
 			end
 		end
+		return nil, 0
 	end
-
-	return nil
-end
 	
 	Scaffold = vape.Categories.Utility:CreateModule({
 		Name = 'Scaffold',
@@ -25420,13 +25419,9 @@ run(function()
 							if #plrs > 0 and not isFuryPotionInUse() then
 								local handItem = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
 								if lastTool ~= sword.tool or (handItem and handItem.Value ~= sword.tool) then
-									local switched = switchItem(sword.tool, 0.08)
+									-- Equip goes out before the hit on the same connection, so no need to wait for it
+									switchItem(sword.tool, 0)
 									lastTool = sword.tool
-									if switched then
-										-- EquipItem is asynchronous.  Give the server one short tick to
-										-- accept the new weapon before sending an attack request.
-										nextAttack = math.max(nextAttack, os.clock() + 0.08)
-									end
 								end
 								-- Stop if disabled or restarted while switchItem yielded.
 								if runId ~= myRun or not Killaura.Enabled then return end
@@ -25456,7 +25451,8 @@ run(function()
 
 									local actualRoot = (v.Character and v.Character.PrimaryPart) or v.RootPart
 									local now = os.clock()
-									local holdingSword = handItem and handItem.Value == sword.tool
+									local handNow = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+									local holdingSword = (not handNow) or handNow.Value == sword.tool or (store.hand and store.hand.tool == sword.tool)
 									local targetAlive = v.Character and v.Character.Parent and entitylib.isVulnerable(v)
 									local serverNow = workspace:GetServerTimeNow()
 									if AttackRemote and actualRoot and holdingSword and targetAlive and not isFuryPotionInUse() then
@@ -25482,17 +25478,22 @@ run(function()
 												})
 											end)
 										end
-										-- 2nd event lands one server tick after the 1st, so if the 1st arrives a hair early
-										-- (rejected by the 17-tick cooldown) the 2nd still counts. Same packet, no extra wait.
-										if secondAt and serverNow >= secondAt then
-											secondAt = nil
-											sendHit()
-										end
-										-- Plan from the later of: the server's last confirmed hit, or the hit we expect landed.
+										-- The server stamps hits on its 1/60s frames, so plan in frames.
+										local tickLen = 1 / 60
+										-- Plan from our last hit. The target's last-damage stamp only counts when it is
+										-- close to ours, so someone else hitting the same target doesn't slow us down.
 										local lastHit = v.Character and tonumber(v.Character:GetAttribute('LastDamageTakenTime')) or 0
-										local base = math.max(lastHit, predLast)
+										local base = predLast
+										if lastHit > 0 and (predLast == 0 or math.abs(lastHit - predLast) <= tickLen * 3) then
+											base = math.max(lastHit, predLast)
+										end
 										local swordSpeed = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
 										local hitGap = (HitGap.Value / 1000) * (swordSpeed / 0.3)
+										-- Frame we want the hit stamped on (285 ms = 17 frames). Aim to arrive half a frame
+										-- before it, so the server handles it on exactly that frame and never a frame late.
+										local gapTicks = math.max(math.floor(hitGap / tickLen + 0.001), 1)
+										local stampAt = base + gapTicks * tickLen
+										local arriveAt = stampAt - tickLen * 0.5
 										-- Read ping twice a second: half the round trip is the time a packet takes to reach the server.
 										if now - lastPingRead > 0.5 then
 											lastPingRead = now
@@ -25505,8 +25506,14 @@ run(function()
 										end
 										-- Send early by one-way ping plus half a frame, so low FPS does not make hits late.
 										local ahead = pingAhead + frameDt / 2
-										if serverNow >= base + hitGap - ahead then
-											predLast = serverNow + ahead
+										-- Backup event: arrives one frame after the 1st. If the 1st came in a hair early and
+										-- got rejected, this one lands on the next frame and still counts.
+										if secondAt and serverNow >= secondAt - ahead then
+											secondAt = nil
+											sendHit()
+										end
+										if serverNow >= arriveAt - ahead then
+											predLast = math.max(stampAt, serverNow + pingAhead)
 											if not Swing.Enabled and not LegitAura.Enabled then
 												bedwars.SwordController:playSwordEffect(meta, false)
 												if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
@@ -25518,8 +25525,8 @@ run(function()
 												end
 											end
 											local sent = sendHit()
-											-- Queue the 2nd event one server tick (1/60s) later, at least one of our frames.
-											secondAt = sent and serverNow + math.max(1 / 60, frameDt) or nil
+											-- Queue the backup to arrive one server frame after the 1st.
+											secondAt = sent and (math.max(arriveAt, serverNow + ahead) + tickLen) or nil
 											if sent then
 												store.attackReach = (delta.Magnitude * 100) // 1 / 100
 												store.attackReachUpdate = tick() + 1
@@ -25670,7 +25677,7 @@ run(function()
 		Max = 320,
 		Default = 285,
 		Suffix = 'ms',
-		Tooltip = 'Time between hits for a 0.3s sword.\nServer floor is 283ms (17 ticks).\nPing and FPS are buffered for you.'
+		Tooltip = 'Time between hits for a 0.3s sword.\n284-299ms = every 17 server frames (fastest).\nPing and FPS are buffered for you.'
 	})
 	UncapFPS = Killaura:CreateToggle({
 		Name = 'Uncap FPS',
