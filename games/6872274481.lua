@@ -25199,6 +25199,7 @@ run(function()
 	local HitGap
 	local UncapFPS
 	local FastHits
+	local SilentFace
 	local FastSwapDelay
 	local FastRange
 	local oldFpsCap
@@ -25409,6 +25410,9 @@ run(function()
 				local swapping = false
 				local fastRay = RaycastParams.new()
 				fastRay.FilterType = Enum.RaycastFilterType.Include
+				-- Silent face: the part we face for the server, and our real turn to put back before the screen draws
+				local silentFacePart
+				local savedRot
 				local hbConn = runService.Heartbeat:Connect(function(dt)
 					frameDt = frameDt * 0.9 + math.min(dt, 0.1) * 0.1
 					local root = entitylib.isAlive and entitylib.character.RootPart
@@ -25418,6 +25422,25 @@ run(function()
 						while #selfTrail > 2 and clock - selfTrail[1][1] > 0.6 do
 							table.remove(selfTrail, 1)
 						end
+						-- Turn to the target after physics, right before our position goes to the server,
+						-- so the server sees us facing them (no ghost hits while moving)
+						if silentFacePart and silentFacePart.Parent then
+							local flat = Vector3.new(silentFacePart.Position.X - root.Position.X, 0, silentFacePart.Position.Z - root.Position.Z)
+							if flat.Magnitude > 0.1 then
+								savedRot = root.CFrame - root.Position
+								root.CFrame = CFrame.lookAt(root.Position, root.Position + flat)
+							end
+						end
+					end
+				end)
+				-- Put our real turn back before the frame is drawn, so on screen nothing tracks
+				runService:BindToRenderStep('KillauraV2SilentFace', Enum.RenderPriority.First.Value, function()
+					if savedRot then
+						local root = entitylib.isAlive and entitylib.character.RootPart
+						if root then
+							root.CFrame = CFrame.new(root.Position) * savedRot
+						end
+						savedRot = nil
 					end
 				end)
 
@@ -25752,6 +25775,8 @@ run(function()
 						end
 
 						local faceRoot = attacked[1] and attacked[1].Entity.RootPart
+						-- Face the target for the server only, while it's in attack range
+						silentFacePart = SilentFace.Enabled and not Face.Enabled and attacked[1] and attacked[1].Check == BoxAttackColor and faceRoot or nil
 						if Face.Enabled and faceRoot and root then
 							local vec = faceRoot.Position * Vector3.new(1, 0, 1)
 							root.CFrame = CFrame.lookAt(root.Position, Vector3.new(vec.X, root.Position.Y + 0.001, vec.Z))
@@ -25769,6 +25794,13 @@ run(function()
 					task.wait(1 / math.clamp(UpdateRate.Value * 4, 240, 1000))
 				until (not Killaura.Enabled) or runId ~= myRun
 				hbConn:Disconnect()
+				runService:UnbindFromRenderStep('KillauraV2SilentFace')
+				silentFacePart = nil
+				if savedRot and entitylib.isAlive then
+					local root = entitylib.character.RootPart
+					root.CFrame = CFrame.new(root.Position) * savedRot
+				end
+				savedRot = nil
 			else
 				runId += 1
 				if oldFpsCap and setfpscap then
@@ -26040,6 +26072,11 @@ run(function()
 		Visible = false
 	})
 	Face = Killaura:CreateToggle({Name = 'Face target'})
+	SilentFace = Killaura:CreateToggle({
+		Name = 'Silent face',
+		Default = true,
+		Tooltip = 'Faces the target only for the server (not on your screen),\nso hits don\'t ghost while you move around.'
+	})
 	Animation = Killaura:CreateToggle({
 		Name = 'Custom Animation',
 		Function = function(callback)
