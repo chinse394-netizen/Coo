@@ -26160,9 +26160,8 @@ run(function()
 	})
 	Face = Killaura:CreateToggle({Name = 'Face target'})
 	LagComp = Killaura:CreateToggle({
-		Name = 'Lag compensation',
-		Default = true,
-		Tooltip = 'Sends where the server sees you and the target (like catsix),\nso hits land on moving players and reach goes past the sword range.'
+		Name = 'Lag compensation (test)',
+		Tooltip = 'Off = the timing that got 36 on the dummy.\nOn = sends where the server sees you and the target (like catsix).\nOnly turn on to test against moving players.'
 	})
 	SilentFace = Killaura:CreateToggle({
 		Name = 'Silent face',
