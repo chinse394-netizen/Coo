@@ -25714,9 +25714,11 @@ run(function()
 											end
 										end
 										-- Fast hits: in the gap between sword hits, swap to a projectile, fire it, swap back
-										if FastHits.Enabled and not secondAt and not swapping and delta.Magnitude <= FastRange.Value then
+										-- Settings come from the FastHits module button
+										local fastMod = vape.Modules.FastHits
+										if fastMod and fastMod.Enabled and fastMod.Range and not secondAt and not swapping and delta.Magnitude <= fastMod.Range.Value then
 											local timeLeft = (arriveAt - ahead) - workspace:GetServerTimeNow()
-											local swapTime = FastSwapDelay.Value / 1000
+											local swapTime = fastMod.SwapDelay.Value / 1000
 											-- Only when the swap fits before the next sword hit, so no sword hit is lost
 											if timeLeft > swapTime + 0.06 then
 												local clock = os.clock()
@@ -25906,27 +25908,6 @@ run(function()
 		Name = 'Uncap FPS',
 		Default = true,
 		Tooltip = 'Sets the FPS cap to 1000 while on.\nMore FPS = hits leave closer to on time.'
-	})
-	FastHits = Killaura:CreateToggle({
-		Name = 'Fast hits',
-		Tooltip = 'Between sword hits, swaps to your crossbow, fireball,\nsnowball, gloop or other projectile, fires it at the\ntarget and swaps back. Uses each item\'s own reload time.'
-	})
-	FastSwapDelay = Killaura:CreateSlider({
-		Name = 'Fast hits swap delay',
-		Min = 0,
-		Max = 120,
-		Default = 30,
-		Suffix = 'ms',
-		Tooltip = 'How long to hold the projectile before firing.\nRaise it if shots don\'t go through.'
-	})
-	FastRange = Killaura:CreateSlider({
-		Name = 'Fast hits range',
-		Min = 5,
-		Max = 40,
-		Default = 20,
-		Suffix = function(val)
-			return val == 1 and 'stud' or 'studs'
-		end
 	})
 	MaxTargets = Killaura:CreateSlider({
 		Name = 'Max targets',
@@ -28256,5 +28237,39 @@ run(function()
 		Name = 'Show panel',
 		Default = true,
 		Tooltip = 'Shows every player\'s weaknesses on the right side of the screen.'
+	})
+end)
+
+run(function()
+	local FastHits
+	-- Works through KillauraV2: between sword hits it swaps to a projectile, fires it, and swaps back
+	FastHits = vape.Categories.Blatant:CreateModule({
+		Name = 'FastHits',
+		Function = function(callback)
+			if callback then
+				local ka = vape.Modules.KillauraV2
+				if ka and not ka.Enabled then
+					notif('FastHits', 'Turn on KillauraV2 too, FastHits works through it.', 5)
+				end
+			end
+		end,
+		Tooltip = 'Between KillauraV2 sword hits, swaps to your crossbow, fireball,\nsnowball, gloop or other projectile, fires it at the target\nand swaps back. Uses each item\'s own reload time.'
+	})
+	FastHits.SwapDelay = FastHits:CreateSlider({
+		Name = 'Swap delay',
+		Min = 0,
+		Max = 120,
+		Default = 30,
+		Suffix = 'ms',
+		Tooltip = 'How long to hold the projectile before firing.\nRaise it if shots don\'t go through.'
+	})
+	FastHits.Range = FastHits:CreateSlider({
+		Name = 'Range',
+		Min = 5,
+		Max = 40,
+		Default = 20,
+		Suffix = function(val)
+			return val == 1 and 'stud' or 'studs'
+		end
 	})
 end)
