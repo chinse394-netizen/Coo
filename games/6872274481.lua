@@ -25623,7 +25623,8 @@ run(function()
 						elseif not ok then
 							fastReport('Shot errored: '..tostring(result))
 						else
-							local inHand = store.hand and store.hand.tool == shot.tool
+							local handValue = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+							local inHand = handValue and handValue.Value == shot.tool
 							fastReport('Server rejected '..shot.item.itemType..' (holding it: '..tostring(inHand)..')')
 						end
 					end)
