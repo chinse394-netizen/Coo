@@ -3229,7 +3229,7 @@ run(function()
 		local function tryPoint(point)
 			-- Arc 1 is the flat shot. Arc 2 is the high lob that comes down over a block edge.
 			for arc = 1, usingAimlib and 1 or 2 do
-				if checks >= 220 or solves >= 48 then return false end
+				if checks >= 140 or solves >= 24 then return false end
 				checks += 1
 				solves += 1
 				local c, f, shotStart, i = aimAt(point, arc)
@@ -3260,9 +3260,9 @@ run(function()
 				 {-0.46, -0.23}, {-0.46, 0.23}, {0.46, -0.23}, {0.46, 0.23}}
 			}
 			for _, offsets in passes do
-				if calc or checks >= 220 or solves >= 48 then break end
+				if calc or checks >= 140 or solves >= 24 then break end
 				for _, part in parts do
-					if calc or checks >= 220 or solves >= 48 then break end
+					if calc or checks >= 140 or solves >= 24 then break end
 					local direction = part.CFrame:PointToObjectSpace(spawnPos)
 					local faceX = math.abs(direction.X / math.max(part.Size.X, 0.01))
 						> math.abs(direction.Z / math.max(part.Size.Z, 0.01))
@@ -3272,7 +3272,7 @@ run(function()
 							and Vector3.new(part.Size.X * face, part.Size.Y * offset[2], part.Size.Z * offset[1])
 							or Vector3.new(part.Size.X * offset[1], part.Size.Y * offset[2], part.Size.Z * face)
 						if tryPoint(part.CFrame:PointToWorldSpace(localPoint)) then break end
-						if checks >= 220 or solves >= 48 then break end
+						if checks >= 140 or solves >= 24 then break end
 					end
 				end
 			end
@@ -25198,6 +25198,9 @@ run(function()
 	local AttackRate
 	local HitGap
 	local UncapFPS
+	local FastHits
+	local FastSwapDelay
+	local FastRange
 	local oldFpsCap
 	local AngleSlider
 	local MaxTargets
@@ -25393,9 +25396,137 @@ run(function()
 				local frameDt = 1 / 60
 				local pingAhead = 0.035
 				local lastPingRead = 0
+				-- Learned time from sending a hit to the server stamping it (self-calibrating, better than ping)
+				local transitSamples = {}
+				local transitEst
+				-- Server time our last 1st hit event left, and the last stamp we saw on each target
+				local lastSendAt = 0
+				local seenHit = setmetatable({}, {__mode = 'k'})
+				-- Our own recent positions, so we can tell the server where IT thinks we are
+				local selfTrail = {}
+				-- Fast hits: when each projectile item can fire again, and whether a swap is running
+				local projReady = {}
+				local swapping = false
+				local fastRay = RaycastParams.new()
+				fastRay.FilterType = Enum.RaycastFilterType.Include
 				local hbConn = runService.Heartbeat:Connect(function(dt)
 					frameDt = frameDt * 0.9 + math.min(dt, 0.1) * 0.1
+					local root = entitylib.isAlive and entitylib.character.RootPart
+					if root then
+						local clock = os.clock()
+						table.insert(selfTrail, {clock, root.Position})
+						while #selfTrail > 2 and clock - selfTrail[1][1] > 0.6 do
+							table.remove(selfTrail, 1)
+						end
+					end
 				end)
+
+				-- Our position a moment ago (what the server has for us right now)
+				local function trailAt(clock, fallback)
+					local count = #selfTrail
+					if count == 0 then
+						return fallback
+					end
+					if clock <= selfTrail[1][1] then
+						return selfTrail[1][2]
+					end
+					for i = count, 2, -1 do
+						local older, newer = selfTrail[i - 1], selfTrail[i]
+						if older[1] <= clock then
+							local span = newer[1] - older[1]
+							local alpha = span > 0 and math.clamp((clock - older[1]) / span, 0, 1) or 1
+							return older[2]:Lerp(newer[2], alpha)
+						end
+					end
+					return selfTrail[count][2]
+				end
+
+				-- One-way trip time: learned from our own stamped hits once we have some, ping until then
+				local function transit()
+					return transitEst or (pingAhead + 1 / 60)
+				end
+
+				local function addTransitSample(sample)
+					table.insert(transitSamples, sample)
+					if #transitSamples > 12 then
+						table.remove(transitSamples, 1)
+					end
+					local sorted = table.clone(transitSamples)
+					table.sort(sorted)
+					-- Low quarter: ignores hits that got pushed a frame late
+					transitEst = sorted[math.max(math.ceil(#sorted * 0.25), 1)]
+				end
+
+				-- Every projectile item we can throw between sword hits (crossbow, fireball, snowball, gloop...)
+				local function getFastShots()
+					local list = {}
+					for _, item in store.inventory.inventory.items do
+						local itemMeta = bedwars.ItemMeta[item.itemType]
+						local src = itemMeta and itemMeta.projectileSource
+						local name = item.itemType
+						-- Skip pearls (they teleport you) and normal bows (they need a long draw)
+						local skip = name:find('pearl') or (name:find('bow') and not name:find('crossbow'))
+						if src and item.tool and not skip then
+							for _, ammo in (src.ammoItemTypes or {}) do
+								if getItem(ammo) then
+									local projType = type(src.projectileType) == 'function' and src.projectileType(ammo) or src.projectileType
+									local projMeta = projType and bedwars.ProjectileMeta[projType]
+									if projMeta then
+										table.insert(list, {item = item, tool = item.tool, proj = projType, meta = projMeta, src = src})
+									end
+									break
+								end
+							end
+						end
+					end
+					return list
+				end
+
+				-- Aim at where the server has the target when the shot gets there, then fire
+				local function fireShot(shot, ent)
+					local root = entitylib.character.RootPart
+					local targetRoot = (ent.Character and ent.Character.PrimaryPart) or ent.RootPart
+					local launchPos = root.Position + Vector3.new(0, 1.5, 0)
+					pcall(function()
+						local native = bedwars.ProjectileController:getLaunchPosition(shot.tool)
+						if typeof(native) == 'Vector3' then
+							launchPos = native
+						end
+					end)
+					local offset = shot.src.fromPositionOffset
+					local origin = launchPos + (typeof(offset) == 'Vector3' and offset or Vector3.zero)
+					local speed = shot.meta.launchVelocity or 100
+					local gravity = shot.meta.gravitationalAcceleration or 196.2
+					local vel = targetRoot.AssemblyLinearVelocity
+					local lead = Vector3.new(vel.X, 0, vel.Z) * (transit() + 0.05)
+					if lead.Magnitude > 8 then
+						lead = lead.Unit * 8
+					end
+					local map = workspace:FindFirstChild('Map')
+					fastRay.FilterDescendantsInstances = map and {map} or {}
+					local aim = prediction.SolveTrajectory(origin, speed, gravity, targetRoot.Position + lead, vel, workspace.Gravity, ent.HipHeight or 2, ent.Jumping and 42.6 or nil, fastRay)
+					if not aim then
+						return false
+					end
+					local velocity = CFrame.lookAt(origin, aim).LookVector * speed
+					local remote
+					pcall(function()
+						remote = bedwars.Client:Get(remotes.FireProjectile).instance
+					end)
+					if not remote then
+						return false
+					end
+					local id = httpService:GenerateGUID(true)
+					pcall(function()
+						bedwars.ProjectileController:createLocalProjectile(shot.meta, shot.proj, shot.proj, origin, id, velocity, {drawDurationSeconds = 1})
+					end)
+					task.spawn(function()
+						pcall(function()
+							remote:InvokeServer(shot.tool, shot.proj, shot.proj, origin, launchPos, velocity, id, {drawDurationSeconds = 1, shotId = httpService:GenerateGUID(false)}, workspace:GetServerTimeNow() - 0.045)
+						end)
+					end)
+					return true
+				end
 				local lastTool
 				local lastErrorWarn = 0
 				repeat
@@ -25447,7 +25578,16 @@ run(function()
 									-- advertises. Drawing/target selection may extend farther, but firing
 									-- beyond this point produces a local swing with no server damage.
 									local serverRange = math.min(AttackRange.Value, tonumber(meta.sword.attackRange) or 14.4)
-									if delta.Magnitude > serverRange then continue end
+									-- Where the server has both of us right now (we're a bit ahead of it, the target a bit behind)
+									local lag = transit()
+									local selfServer = trailAt(os.clock() - lag, selfpos)
+									local targetVel = v.RootPart.AssemblyLinearVelocity
+									local targetLead = Vector3.new(targetVel.X, 0, targetVel.Z) * (lag + 0.08)
+									if targetLead.Magnitude > 8 then
+										targetLead = targetLead.Unit * 8
+									end
+									local targetServer = v.RootPart.Position + targetLead
+									if delta.Magnitude > serverRange and (targetServer - selfServer).Magnitude > serverRange then continue end
 
 									local actualRoot = (v.Character and v.Character.PrimaryPart) or v.RootPart
 									local now = os.clock()
@@ -25455,11 +25595,16 @@ run(function()
 									local holdingSword = (not handNow) or handNow.Value == sword.tool or (store.hand and store.hand.tool == sword.tool)
 									local targetAlive = v.Character and v.Character.Parent and entitylib.isVulnerable(v)
 									local serverNow = workspace:GetServerTimeNow()
-									if AttackRemote and actualRoot and holdingSword and targetAlive and not isFuryPotionInUse() then
+									if AttackRemote and actualRoot and holdingSword and targetAlive and not swapping and not isFuryPotionInUse() then
 										local function sendHit()
 											return pcall(function()
-												local currentPosition = actualRoot.Position
-												local currentDirection = CFrame.lookAt(selfpos, currentPosition).LookVector
+												-- Send positions as the server sees them, so hits still count while we both move
+												local currentPosition = actualRoot.Position + targetLead
+												local sendSelf = selfServer
+												if (currentPosition - sendSelf).Magnitude > serverRange and (actualRoot.Position - selfpos).Magnitude <= serverRange then
+													currentPosition, sendSelf = actualRoot.Position, selfpos
+												end
+												local currentDirection = CFrame.lookAt(sendSelf, currentPosition).LookVector
 												-- Keep the local sword controller's attack timestamp in sync
 												-- with the remote request for faster client hit registration.
 												bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
@@ -25469,23 +25614,31 @@ run(function()
 													entityInstance = v.Character,
 													validate = {
 														raycast = {
-															cameraPosition = {value = selfpos},
-															cursorDirection = {value = currentDirection}
-														},
-														targetPosition = {value = currentPosition},
-														selfPosition = {value = selfpos}
+																cameraPosition = {value = sendSelf},
+																cursorDirection = {value = currentDirection}
+															},
+															targetPosition = {value = currentPosition},
+															selfPosition = {value = sendSelf}
 													}
 												})
 											end)
 										end
 										-- The server stamps hits on its 1/60s frames, so plan in frames.
 										local tickLen = 1 / 60
-										-- Plan from our last hit. The target's last-damage stamp only counts when it is
-										-- close to ours, so someone else hitting the same target doesn't slow us down.
 										local lastHit = v.Character and tonumber(v.Character:GetAttribute('LastDamageTakenTime')) or 0
+										-- A new stamp after our send is our hit landing: learn how long the trip took
+										if lastHit ~= seenHit[v.Character] then
+											seenHit[v.Character] = lastHit
+											local sample = lastHit - lastSendAt
+											if lastSendAt > 0 and sample > 0 and sample < 0.5 then
+												addTransitSample(sample)
+											end
+										end
+										-- Plan from the server's stamp once it confirms our last hit. Until then use our estimate,
+										-- so someone else hitting the same target doesn't slow us down.
 										local base = predLast
-										if lastHit > 0 and (predLast == 0 or math.abs(lastHit - predLast) <= tickLen * 3) then
-											base = math.max(lastHit, predLast)
+										if lastHit > 0 and lastHit >= lastSendAt - 0.02 then
+											base = lastHit
 										end
 										local swordSpeed = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
 										local hitGap = (HitGap.Value / 1000) * (swordSpeed / 0.3)
@@ -25493,7 +25646,7 @@ run(function()
 										-- before it, so the server handles it on exactly that frame and never a frame late.
 										local gapTicks = math.max(math.floor(hitGap / tickLen + 0.001), 1)
 										local stampAt = base + gapTicks * tickLen
-										local arriveAt = stampAt - tickLen * 0.5
+										local arriveAt = stampAt - tickLen * (transitEst and 0.25 or 0.5)
 										-- Read ping twice a second: half the round trip is the time a packet takes to reach the server.
 										if now - lastPingRead > 0.5 then
 											lastPingRead = now
@@ -25504,8 +25657,8 @@ run(function()
 												pingAhead = pingAhead * 0.7 + math.clamp(pingMs / 2000, 0, 0.25) * 0.3
 											end
 										end
-										-- Send early by one-way ping plus half a frame, so low FPS does not make hits late.
-										local ahead = pingAhead + frameDt / 2
+										-- Send early by the learned trip time plus half a frame, so low FPS does not make hits late.
+										local ahead = transit() + frameDt / 2
 										-- Backup event: arrives one frame after the 1st. If the 1st came in a hair early and
 										-- got rejected, this one lands on the next frame and still counts.
 										if secondAt and serverNow >= secondAt - ahead then
@@ -25513,7 +25666,8 @@ run(function()
 											sendHit()
 										end
 										if serverNow >= arriveAt - ahead then
-											predLast = math.max(stampAt, serverNow + pingAhead)
+											predLast = math.max(stampAt, serverNow + transit())
+											lastSendAt = serverNow
 											if not Swing.Enabled and not LegitAura.Enabled then
 												bedwars.SwordController:playSwordEffect(meta, false)
 												if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
@@ -25534,6 +25688,43 @@ run(function()
 												-- Failed remote: retry on the next loop.
 												predLast = 0
 												secondAt = nil
+											end
+										end
+										-- Fast hits: in the gap between sword hits, swap to a projectile, fire it, swap back
+										if FastHits.Enabled and not secondAt and not swapping and delta.Magnitude <= FastRange.Value then
+											local timeLeft = (arriveAt - ahead) - workspace:GetServerTimeNow()
+											local swapTime = FastSwapDelay.Value / 1000
+											-- Only when the swap fits before the next sword hit, so no sword hit is lost
+											if timeLeft > swapTime + 0.06 then
+												local clock = os.clock()
+												for _, shot in getFastShots() do
+													if clock >= (projReady[shot.item.itemType] or 0) then
+														-- Only shoot when nothing is in the way
+														local map = workspace:FindFirstChild('Map')
+														fastRay.FilterDescendantsInstances = map and {map} or {}
+														local eye = selfpos + Vector3.new(0, 1.5, 0)
+														if workspace:Raycast(eye, actualRoot.Position - eye, fastRay) == nil then
+															-- Each item's own reload time (crossbow, fireball, snowball...)
+															projReady[shot.item.itemType] = clock + (tonumber(shot.src.fireDelaySec) or 0.5) + 0.05
+															swapping = true
+															local swordTool = sword.tool
+															task.spawn(function()
+																pcall(function()
+																	switchItem(shot.tool, 0)
+																	if swapTime > 0 then
+																		task.wait(swapTime)
+																	end
+																	if entitylib.isAlive and v.RootPart and v.RootPart.Parent then
+																		fireShot(shot, v)
+																	end
+																end)
+																switchItem(swordTool, 0)
+																swapping = false
+															end)
+														end
+														break
+													end
+												end
 											end
 										end
 									end
@@ -25683,6 +25874,27 @@ run(function()
 		Name = 'Uncap FPS',
 		Default = true,
 		Tooltip = 'Sets the FPS cap to 1000 while on.\nMore FPS = hits leave closer to on time.'
+	})
+	FastHits = Killaura:CreateToggle({
+		Name = 'Fast hits',
+		Tooltip = 'Between sword hits, swaps to your crossbow, fireball,\nsnowball, gloop or other projectile, fires it at the\ntarget and swaps back. Uses each item\'s own reload time.'
+	})
+	FastSwapDelay = Killaura:CreateSlider({
+		Name = 'Fast hits swap delay',
+		Min = 0,
+		Max = 120,
+		Default = 30,
+		Suffix = 'ms',
+		Tooltip = 'How long to hold the projectile before firing.\nRaise it if shots don\'t go through.'
+	})
+	FastRange = Killaura:CreateSlider({
+		Name = 'Fast hits range',
+		Min = 5,
+		Max = 40,
+		Default = 20,
+		Suffix = function(val)
+			return val == 1 and 'stud' or 'studs'
+		end
 	})
 	MaxTargets = Killaura:CreateSlider({
 		Name = 'Max targets',
