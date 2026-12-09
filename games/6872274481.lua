@@ -25794,7 +25794,7 @@ run(function()
 											elseif lastHit > pendingHit.before + 0.001 then
 												stampTrust[v.Character] = true
 												pendingHit = nil
-											elseif ResendMiss.Enabled and moving and stampTrust[v.Character] and not secondAt and sentLastMinute() < 200 and serverNow > pendingHit.due + pingAhead * 2 + 0.05 then
+											elseif ResendMiss.Enabled and moving and stampTrust[v.Character] and not secondAt and sentLastMinute() < 270 and serverNow > pendingHit.due + pingAhead * 2 + 0.05 then
 												-- Only while moving: standing still already gets every hit, and a resend there just delays the next one
 												pendingHit = nil
 												predLast = lastHit
@@ -25809,9 +25809,9 @@ run(function()
 										-- Frame we want the hit stamped on (285 ms = 17 frames). Aim to arrive half a frame
 										-- before it, so the server handles it on exactly that frame and never a frame late.
 										local gapTicks = math.max(math.floor(hitGap / tickLen + 0.001), 1)
-										-- Long fight: before the server's 300 a minute runs out, stop backup events and use 18 frames
-										-- (always accepted). That is 200 a minute, so KillauraV2 never has to stop hitting
-										local lowRoom = sentLastMinute() >= 200
+										-- Only after about 37s of nonstop hitting in one minute: stop backup events and use 18 frames
+										-- (always accepted) so the server's 300 a minute never runs out. Normal fights and tests stay at full speed
+										local lowRoom = sentLastMinute() >= 270
 										if lowRoom then
 											gapTicks += 1
 										end
@@ -25837,7 +25837,7 @@ run(function()
 												sendHit()
 											end
 										end
-										if serverNow >= arriveAt - ahead and sentLastMinute() < 298 then
+										if serverNow >= arriveAt - ahead then
 											predLast = math.max(stampAt, serverNow + pingAhead)
 											if not Swing.Enabled and not LegitAura.Enabled then
 												bedwars.SwordController:playSwordEffect(meta, false)
