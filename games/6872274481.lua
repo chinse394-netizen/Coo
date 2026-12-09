@@ -25207,7 +25207,6 @@ run(function()
 	local FastDebug
 	local SilentFace
 	local LagComp
-	local HitStats
 	local MoveFix
 	local ResendMiss
 	local oldFpsCap
@@ -25405,60 +25404,25 @@ run(function()
 				local pendingHit = nil
 				-- Targets whose damage stamp we've seen move after our hit, so a stamp that doesn't move means a miss
 				local stampTrust = setmetatable({}, {__mode = 'k'})
+				-- Last time you or the target were moving. Standing still uses the plain 36-hit way;
+				-- moving tricks only turn on while moving (and for 0.4s after, so they don't flicker)
+				local lastMoveAt = 0
+				-- The server takes at most 300 SwordHit events a minute (the game's default limit).
+				-- Count what we sent in the last minute so long fights never run out mid-fight.
+				local sendTimes = {}
+				local function sentLastMinute()
+					local clock = os.clock()
+					while sendTimes[1] and clock - sendTimes[1] > 61 do
+						table.remove(sendTimes, 1)
+					end
+					return #sendTimes
+				end
 				-- Smoothed frame time and ping, used to send each hit early by the right amount.
 				local frameDt = 1 / 60
 				local pingAhead = 0.035
 				local lastPingRead = 0
-				-- Hit stats: real hits that landed (the target's damage stamp moved) and sword events sent
-				local statLanded = {}
-				local statSent = {}
-				local statSeen = setmetatable({}, {__mode = 'k'})
-				local statGui, statLabel
-				if HitStats.Enabled then
-					statGui = Instance.new('ScreenGui')
-					statGui.Name = 'KV2Stats'
-					statGui.ResetOnSpawn = false
-					statLabel = Instance.new('TextLabel')
-					statLabel.Size = UDim2.fromOffset(260, 58)
-					statLabel.Position = UDim2.new(0.5, -130, 0, 60)
-					statLabel.BackgroundTransparency = 0.4
-					statLabel.BackgroundColor3 = Color3.new(0, 0, 0)
-					statLabel.TextColor3 = Color3.new(1, 1, 1)
-					statLabel.Font = Enum.Font.GothamMedium
-					statLabel.TextSize = 14
-					statLabel.Text = ''
-					statLabel.Parent = statGui
-					local okParent = pcall(function()
-						statGui.Parent = gethui and gethui() or coreGui
-					end)
-					if not okParent then
-						statGui.Parent = lplr:WaitForChild('PlayerGui')
-					end
-				end
-				local function countSince(list, age)
-					local clock = os.clock()
-					while list[1] and clock - list[1] > 61 do
-						table.remove(list, 1)
-					end
-					local n = 0
-					for i = #list, 1, -1 do
-						if clock - list[i] > age then
-							break
-						end
-						n += 1
-					end
-					return n
-				end
-				local lastStatDraw = 0
 				local hbConn = runService.Heartbeat:Connect(function(dt)
 					frameDt = frameDt * 0.9 + math.min(dt, 0.1) * 0.1
-					if statLabel and os.clock() - lastStatDraw > 0.2 then
-						lastStatDraw = os.clock()
-						local sentMinute = countSince(statSent, 60)
-						statLabel.Text = 'Hits landed (last 10s): '..countSince(statLanded, 10)
-							..'\nSword events (last 60s): '..sentMinute..' / 300'
-							..(sentMinute >= 300 and '\nOVER SERVER LIMIT - hits get dropped' or '')
-					end
 				end)
 
 				-- Silent face: face the target only in what the server sees, put our real turn back before drawing
@@ -25538,7 +25502,6 @@ run(function()
 				end
 				local projReady = {}
 				local swapping = false
-				local swapStarted = 0
 				local shotIndex = 0
 				local hitRay = RaycastParams.new()
 				hitRay.FilterType = Enum.RaycastFilterType.Exclude
@@ -25721,10 +25684,6 @@ run(function()
 
 							if #plrs > 0 and not isFuryPotionInUse() then
 								local handItem = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
-								if swapping and os.clock() - swapStarted > 1 then
-									-- A swap that never finished must not stop KillauraV2 for good
-									swapping = false
-								end
 								-- Don't grab the sword back while Fast hits is holding a projectile (that undid the swap
 								-- right away, so the shot went out while holding the sword and the server threw it away)
 								if not swapping and (lastTool ~= sword.tool or (handItem and handItem.Value ~= sword.tool)) then
@@ -25761,8 +25720,11 @@ run(function()
 									-- Only change what we send when someone is moving, so standing still stays exactly the same
 									local selfVel = root.AssemblyLinearVelocity
 									local otherVel = v.RootPart.AssemblyLinearVelocity
-									local moving = Vector3.new(selfVel.X, 0, selfVel.Z).Magnitude > 2 or Vector3.new(otherVel.X, 0, otherVel.Z).Magnitude > 2
-									if LagComp.Enabled or MoveFix.Enabled then
+									if Vector3.new(selfVel.X, 0, selfVel.Z).Magnitude > 2 or Vector3.new(otherVel.X, 0, otherVel.Z).Magnitude > 2 then
+										lastMoveAt = os.clock()
+									end
+									local moving = os.clock() - lastMoveAt < 0.4
+									if LagComp.Enabled or (MoveFix.Enabled and moving) then
 										-- The server checks us from where it last saw us (70-110ms ago) against where the target really is,
 										-- and allows a bit past the sword's reach
 										local nowClock = os.clock()
@@ -25798,7 +25760,7 @@ run(function()
 												-- Keep the local sword controller's attack timestamp in sync
 												-- with the remote request for faster client hit registration.
 												bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
-												table.insert(statSent, os.clock())
+												table.insert(sendTimes, os.clock())
 												AttackRemote:FireServer({
 													weapon = sword.tool,
 													chargedAttack = {chargeRatio = 0},
@@ -25819,12 +25781,6 @@ run(function()
 										-- Plan from our last hit. The target's last-damage stamp only counts when it is
 										-- close to ours, so someone else hitting the same target doesn't slow us down.
 										local lastHit = v.Character and tonumber(v.Character:GetAttribute('LastDamageTakenTime')) or 0
-										if v.Character and lastHit > (statSeen[v.Character] or 0) then
-											if (statSeen[v.Character] or 0) > 0 then
-												table.insert(statLanded, os.clock())
-											end
-											statSeen[v.Character] = lastHit
-										end
 										-- Missed hit check: if our hit should be showing by now but the target's stamp never moved,
 										-- it got rejected, so send the next one right away instead of waiting a whole sword cooldown
 										if pendingHit then
@@ -25833,7 +25789,7 @@ run(function()
 											elseif lastHit > pendingHit.before + 0.001 then
 												stampTrust[v.Character] = true
 												pendingHit = nil
-											elseif ResendMiss.Enabled and moving and stampTrust[v.Character] and not secondAt and serverNow > pendingHit.due + pingAhead * 2 + 0.05 then
+											elseif ResendMiss.Enabled and moving and stampTrust[v.Character] and not secondAt and sentLastMinute() < 240 and serverNow > pendingHit.due + pingAhead * 2 + 0.05 then
 												-- Only while moving: standing still already gets every hit, and a resend there just delays the next one
 												pendingHit = nil
 												predLast = lastHit
@@ -25848,6 +25804,11 @@ run(function()
 										-- Frame we want the hit stamped on (285 ms = 17 frames). Aim to arrive half a frame
 										-- before it, so the server handles it on exactly that frame and never a frame late.
 										local gapTicks = math.max(math.floor(hitGap / tickLen + 0.001), 1)
+										-- Low on room (long fight): stop backup events and use 18 frames, which the server always takes
+										local lowRoom = sentLastMinute() >= 260
+										if lowRoom then
+											gapTicks += 1
+										end
 										local stampAt = base + gapTicks * tickLen
 										local arriveAt = stampAt - tickLen * 0.5
 										-- Read ping twice a second: half the round trip is the time a packet takes to reach the server.
@@ -25866,9 +25827,11 @@ run(function()
 										-- got rejected, this one lands on the next frame and still counts.
 										if secondAt and serverNow >= secondAt - ahead then
 											secondAt = nil
-											sendHit()
+											if not lowRoom then
+												sendHit()
+											end
 										end
-										if serverNow >= arriveAt - ahead then
+										if serverNow >= arriveAt - ahead and sentLastMinute() < 298 then
 											predLast = math.max(stampAt, serverNow + pingAhead)
 											if not Swing.Enabled and not LegitAura.Enabled then
 												bedwars.SwordController:playSwordEffect(meta, false)
@@ -25902,24 +25865,16 @@ run(function()
 													if #shots == 0 then
 														fastReport('No crossbow, bow, fireball, snowball or other projectile in your inventory')
 													end
-													-- Take the next item whose cooldown is already over, so a slow crossbow doesn't block a ready snowball
-													local clock = os.clock()
-													local shot
-													for _ = 1, #shots do
+													if #shots > 0 then
 														shotIndex = shotIndex % #shots + 1
-														if clock >= (projReady[shots[shotIndex].item.itemType] or 0) then
-															shot = shots[shotIndex]
-															break
-														end
-													end
-													if shot then
-														-- Fire as soon as the item's own cooldown is over (the swap limit check above keeps us under 300 a minute)
-														if clock >= (projReady[shot.item.itemType] or 0) and clock - (projReady.lastShot or 0) >= 0.25 then
+														local shot = shots[shotIndex]
+														local clock = os.clock()
+														-- At most one shot every 0.45s: 2 swaps each stays under the 300 swaps a minute limit for good
+														if clock >= (projReady[shot.item.itemType] or 0) and clock - (projReady.lastShot or 0) >= 0.45 then
 															projReady.lastShot = clock
 															-- Each item's own reload time
 															projReady[shot.item.itemType] = clock + (tonumber(shot.src.fireDelaySec) or 0.1)
 															swapping = true
-															swapStarted = clock
 															local swordTool = sword.tool
 															task.spawn(function()
 																fastReport('Swapping to '..shot.item.itemType)
@@ -25933,8 +25888,7 @@ run(function()
 																if not ok then
 																	fastReport('Error: '..tostring(err))
 																end
-																-- Straight back to the sword; the next sword hit goes out after this on the same connection
-																pcall(switchItem, swordTool, 0)
+																switchItem(swordTool, 0.05)
 																swapping = false
 															end)
 														end
@@ -25966,7 +25920,7 @@ run(function()
 						end
 
 						local faceRoot = attacked[1] and attacked[1].Entity.RootPart
-						silentFacePart = (SilentFace.Enabled or MoveFix.Enabled) and not Face.Enabled and attacked[1] and attacked[1].Check == BoxAttackColor and faceRoot or nil
+						silentFacePart = (SilentFace.Enabled or (MoveFix.Enabled and os.clock() - lastMoveAt < 0.4)) and not Face.Enabled and attacked[1] and attacked[1].Check == BoxAttackColor and faceRoot or nil
 						if Face.Enabled and faceRoot and root then
 							local vec = faceRoot.Position * Vector3.new(1, 0, 1)
 							root.CFrame = CFrame.lookAt(root.Position, Vector3.new(vec.X, root.Position.Y + 0.001, vec.Z))
@@ -25984,9 +25938,6 @@ run(function()
 					task.wait(1 / math.clamp(UpdateRate.Value * 4, 240, 1000))
 				until (not Killaura.Enabled) or runId ~= myRun
 				hbConn:Disconnect()
-				if statGui then
-					statGui:Destroy()
-				end
 				faceConn:Disconnect()
 				runService:UnbindFromRenderStep('KillauraV2SilentFace')
 				silentFacePart = nil
@@ -26106,12 +26057,12 @@ run(function()
 		Tooltip = 'Between sword hits, swaps to your crossbow, bow, fireball,\nsnowball, gloop or other projectile, fires it at the target\nand swaps back. Uses each item\'s own reload time.'
 	})
 	FastSwapDelay = Killaura:CreateSlider({
-		Name = 'Fast hits hold time',
+		Name = 'Fast hits swap delay',
 		Min = 0,
 		Max = 150,
-		Default = 50,
+		Default = 100,
 		Suffix = 'ms',
-		Tooltip = 'How long to hold the projectile before firing, then it swaps right back.\nRaise it if the messages say the server rejected the shot.'
+		Tooltip = 'How long to hold the projectile before firing.\nRaise it if shots don\'t go through.'
 	})
 	FastDebug = Killaura:CreateToggle({
 		Name = 'Fast hits messages',
@@ -26271,11 +26222,6 @@ run(function()
 		Visible = false
 	})
 	Face = Killaura:CreateToggle({Name = 'Face target'})
-	HitStats = Killaura:CreateToggle({
-		Name = 'Hit stats',
-		Default = true,
-		Tooltip = 'Shows how many hits really landed in the last 10s,\nand how close you are to the server limit (300 sword events a minute).\nTurn KillauraV2 off and on after changing this.'
-	})
 	MoveFix = Killaura:CreateToggle({
 		Name = 'Moving hits fix',
 		Default = true,
