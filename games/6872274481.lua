@@ -25729,7 +25729,7 @@ run(function()
 										lastMoveAt = os.clock()
 									end
 									local moving = os.clock() - lastMoveAt < 0.4
-									if LagComp.Enabled or (MoveFix.Enabled and moving) then
+									if LagComp.Enabled or MoveFix.Enabled then
 										-- The server checks us from where it last saw us (70-110ms ago) against where the target really is,
 										-- and allows a bit past the sword's reach
 										local nowClock = os.clock()
@@ -25935,7 +25935,7 @@ run(function()
 						end
 
 						local faceRoot = attacked[1] and attacked[1].Entity.RootPart
-						silentFacePart = (SilentFace.Enabled or (MoveFix.Enabled and os.clock() - lastMoveAt < 0.4)) and not Face.Enabled and attacked[1] and attacked[1].Check == BoxAttackColor and faceRoot or nil
+						silentFacePart = (SilentFace.Enabled or MoveFix.Enabled) and not Face.Enabled and attacked[1] and attacked[1].Check == BoxAttackColor and faceRoot or nil
 						if Face.Enabled and faceRoot and root then
 							local vec = faceRoot.Position * Vector3.new(1, 0, 1)
 							root.CFrame = CFrame.lookAt(root.Position, Vector3.new(vec.X, root.Position.Y + 0.001, vec.Z))
