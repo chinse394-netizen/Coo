@@ -25684,7 +25684,9 @@ run(function()
 
 							if #plrs > 0 and not isFuryPotionInUse() then
 								local handItem = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
-								if lastTool ~= sword.tool or (handItem and handItem.Value ~= sword.tool) then
+								-- Don't grab the sword back while Fast hits is holding a projectile (that undid the swap
+								-- right away, so the shot went out while holding the sword and the server threw it away)
+								if not swapping and (lastTool ~= sword.tool or (handItem and handItem.Value ~= sword.tool)) then
 									-- Equip goes out before the hit on the same connection, so no need to wait for it
 									switchItem(sword.tool, 0)
 									lastTool = sword.tool
