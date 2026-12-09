@@ -25207,6 +25207,7 @@ run(function()
 	local FastDebug
 	local SilentFace
 	local LagComp
+	local HitStats
 	local MoveFix
 	local ResendMiss
 	local oldFpsCap
@@ -25408,8 +25409,56 @@ run(function()
 				local frameDt = 1 / 60
 				local pingAhead = 0.035
 				local lastPingRead = 0
+				-- Hit stats: real hits that landed (the target's damage stamp moved) and sword events sent
+				local statLanded = {}
+				local statSent = {}
+				local statSeen = setmetatable({}, {__mode = 'k'})
+				local statGui, statLabel
+				if HitStats.Enabled then
+					statGui = Instance.new('ScreenGui')
+					statGui.Name = 'KV2Stats'
+					statGui.ResetOnSpawn = false
+					statLabel = Instance.new('TextLabel')
+					statLabel.Size = UDim2.fromOffset(260, 58)
+					statLabel.Position = UDim2.new(0.5, -130, 0, 60)
+					statLabel.BackgroundTransparency = 0.4
+					statLabel.BackgroundColor3 = Color3.new(0, 0, 0)
+					statLabel.TextColor3 = Color3.new(1, 1, 1)
+					statLabel.Font = Enum.Font.GothamMedium
+					statLabel.TextSize = 14
+					statLabel.Text = ''
+					statLabel.Parent = statGui
+					local okParent = pcall(function()
+						statGui.Parent = gethui and gethui() or coreGui
+					end)
+					if not okParent then
+						statGui.Parent = lplr:WaitForChild('PlayerGui')
+					end
+				end
+				local function countSince(list, age)
+					local clock = os.clock()
+					while list[1] and clock - list[1] > 61 do
+						table.remove(list, 1)
+					end
+					local n = 0
+					for i = #list, 1, -1 do
+						if clock - list[i] > age then
+							break
+						end
+						n += 1
+					end
+					return n
+				end
+				local lastStatDraw = 0
 				local hbConn = runService.Heartbeat:Connect(function(dt)
 					frameDt = frameDt * 0.9 + math.min(dt, 0.1) * 0.1
+					if statLabel and os.clock() - lastStatDraw > 0.2 then
+						lastStatDraw = os.clock()
+						local sentMinute = countSince(statSent, 60)
+						statLabel.Text = 'Hits landed (last 10s): '..countSince(statLanded, 10)
+							..'\nSword events (last 60s): '..sentMinute..' / 300'
+							..(sentMinute >= 300 and '\nOVER SERVER LIMIT - hits get dropped' or '')
+					end
 				end)
 
 				-- Silent face: face the target only in what the server sees, put our real turn back before drawing
@@ -25749,6 +25798,7 @@ run(function()
 												-- Keep the local sword controller's attack timestamp in sync
 												-- with the remote request for faster client hit registration.
 												bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
+												table.insert(statSent, os.clock())
 												AttackRemote:FireServer({
 													weapon = sword.tool,
 													chargedAttack = {chargeRatio = 0},
@@ -25769,6 +25819,12 @@ run(function()
 										-- Plan from our last hit. The target's last-damage stamp only counts when it is
 										-- close to ours, so someone else hitting the same target doesn't slow us down.
 										local lastHit = v.Character and tonumber(v.Character:GetAttribute('LastDamageTakenTime')) or 0
+										if v.Character and lastHit > (statSeen[v.Character] or 0) then
+											if (statSeen[v.Character] or 0) > 0 then
+												table.insert(statLanded, os.clock())
+											end
+											statSeen[v.Character] = lastHit
+										end
 										-- Missed hit check: if our hit should be showing by now but the target's stamp never moved,
 										-- it got rejected, so send the next one right away instead of waiting a whole sword cooldown
 										if pendingHit then
@@ -25928,6 +25984,9 @@ run(function()
 					task.wait(1 / math.clamp(UpdateRate.Value * 4, 240, 1000))
 				until (not Killaura.Enabled) or runId ~= myRun
 				hbConn:Disconnect()
+				if statGui then
+					statGui:Destroy()
+				end
 				faceConn:Disconnect()
 				runService:UnbindFromRenderStep('KillauraV2SilentFace')
 				silentFacePart = nil
@@ -26212,6 +26271,11 @@ run(function()
 		Visible = false
 	})
 	Face = Killaura:CreateToggle({Name = 'Face target'})
+	HitStats = Killaura:CreateToggle({
+		Name = 'Hit stats',
+		Default = true,
+		Tooltip = 'Shows how many hits really landed in the last 10s,\nand how close you are to the server limit (300 sword events a minute).\nTurn KillauraV2 off and on after changing this.'
+	})
 	MoveFix = Killaura:CreateToggle({
 		Name = 'Moving hits fix',
 		Default = true,
