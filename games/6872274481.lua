@@ -25502,6 +25502,7 @@ run(function()
 				end
 				local projReady = {}
 				local swapping = false
+				local swapStarted = 0
 				local shotIndex = 0
 				local hitRay = RaycastParams.new()
 				hitRay.FilterType = Enum.RaycastFilterType.Exclude
@@ -25684,6 +25685,10 @@ run(function()
 
 							if #plrs > 0 and not isFuryPotionInUse() then
 								local handItem = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+								if swapping and os.clock() - swapStarted > 1 then
+									-- A swap that never finished must not stop KillauraV2 for good
+									swapping = false
+								end
 								-- Don't grab the sword back while Fast hits is holding a projectile (that undid the swap
 								-- right away, so the shot went out while holding the sword and the server threw it away)
 								if not swapping and (lastTool ~= sword.tool or (handItem and handItem.Value ~= sword.tool)) then
@@ -25789,7 +25794,7 @@ run(function()
 											elseif lastHit > pendingHit.before + 0.001 then
 												stampTrust[v.Character] = true
 												pendingHit = nil
-											elseif ResendMiss.Enabled and moving and stampTrust[v.Character] and not secondAt and sentLastMinute() < 240 and serverNow > pendingHit.due + pingAhead * 2 + 0.05 then
+											elseif ResendMiss.Enabled and moving and stampTrust[v.Character] and not secondAt and sentLastMinute() < 200 and serverNow > pendingHit.due + pingAhead * 2 + 0.05 then
 												-- Only while moving: standing still already gets every hit, and a resend there just delays the next one
 												pendingHit = nil
 												predLast = lastHit
@@ -25804,8 +25809,9 @@ run(function()
 										-- Frame we want the hit stamped on (285 ms = 17 frames). Aim to arrive half a frame
 										-- before it, so the server handles it on exactly that frame and never a frame late.
 										local gapTicks = math.max(math.floor(hitGap / tickLen + 0.001), 1)
-										-- Low on room (long fight): stop backup events and use 18 frames, which the server always takes
-										local lowRoom = sentLastMinute() >= 260
+										-- Long fight: before the server's 300 a minute runs out, stop backup events and use 18 frames
+										-- (always accepted). That is 200 a minute, so KillauraV2 never has to stop hitting
+										local lowRoom = sentLastMinute() >= 200
 										if lowRoom then
 											gapTicks += 1
 										end
@@ -25865,16 +25871,24 @@ run(function()
 													if #shots == 0 then
 														fastReport('No crossbow, bow, fireball, snowball or other projectile in your inventory')
 													end
-													if #shots > 0 then
+													-- Take the next item whose cooldown is already over, so a slow crossbow doesn't block a ready snowball
+													local clock = os.clock()
+													local shot
+													for _ = 1, #shots do
 														shotIndex = shotIndex % #shots + 1
-														local shot = shots[shotIndex]
-														local clock = os.clock()
-														-- At most one shot every 0.45s: 2 swaps each stays under the 300 swaps a minute limit for good
-														if clock >= (projReady[shot.item.itemType] or 0) and clock - (projReady.lastShot or 0) >= 0.45 then
+														if clock >= (projReady[shots[shotIndex].item.itemType] or 0) then
+															shot = shots[shotIndex]
+															break
+														end
+													end
+													if shot then
+														-- Fire as soon as the item's own cooldown is over (the swap limit check above keeps us under 300 a minute)
+														if clock >= (projReady[shot.item.itemType] or 0) and clock - (projReady.lastShot or 0) >= 0.25 then
 															projReady.lastShot = clock
 															-- Each item's own reload time
 															projReady[shot.item.itemType] = clock + (tonumber(shot.src.fireDelaySec) or 0.1)
 															swapping = true
+															swapStarted = clock
 															local swordTool = sword.tool
 															task.spawn(function()
 																fastReport('Swapping to '..shot.item.itemType)
@@ -25888,7 +25902,8 @@ run(function()
 																if not ok then
 																	fastReport('Error: '..tostring(err))
 																end
-																switchItem(swordTool, 0.05)
+																-- Straight back to the sword; the next sword hit goes out after this on the same connection
+																pcall(switchItem, swordTool, 0)
 																swapping = false
 															end)
 														end
@@ -26057,12 +26072,12 @@ run(function()
 		Tooltip = 'Between sword hits, swaps to your crossbow, bow, fireball,\nsnowball, gloop or other projectile, fires it at the target\nand swaps back. Uses each item\'s own reload time.'
 	})
 	FastSwapDelay = Killaura:CreateSlider({
-		Name = 'Fast hits swap delay',
+		Name = 'Fast hits hold time',
 		Min = 0,
 		Max = 150,
-		Default = 100,
+		Default = 50,
 		Suffix = 'ms',
-		Tooltip = 'How long to hold the projectile before firing.\nRaise it if shots don\'t go through.'
+		Tooltip = 'How long to hold the projectile before firing, then it swaps right back.\nRaise it if the messages say the server rejected the shot.'
 	})
 	FastDebug = Killaura:CreateToggle({
 		Name = 'Fast hits messages',
