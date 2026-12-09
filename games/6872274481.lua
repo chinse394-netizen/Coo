@@ -25195,6 +25195,8 @@ run(function()
 	local FastDebug
 	local SilentFace
 	local LagComp
+	local MoveFix
+	local ResendMiss
 	local oldFpsCap
 	local AngleSlider
 	local MaxTargets
@@ -25386,6 +25388,10 @@ run(function()
 				local predLast = 0
 				-- When the 2nd SwordHit event for the current hit goes out.
 				local secondAt = nil
+				-- The hit we are waiting to see land (the target's damage stamp should move)
+				local pendingHit = nil
+				-- Targets whose damage stamp we've seen move after our hit, so a stamp that doesn't move means a miss
+				local stampTrust = setmetatable({}, {__mode = 'k'})
 				-- Smoothed frame time and ping, used to send each hit early by the right amount.
 				local frameDt = 1 / 60
 				local pingAhead = 0.035
@@ -25631,6 +25637,7 @@ run(function()
 					return true
 				end
 				local lastTool
+				local lastEquip = 0
 				local lastErrorWarn = 0
 				repeat
 					local attacked = {}
@@ -25683,7 +25690,11 @@ run(function()
 									local reach = tonumber(meta.sword.attackRange) or 14.4
 									local serverRange = math.min(AttackRange.Value, reach)
 									local claimSelf, claimTarget, claimDir
-									if LagComp.Enabled then
+									-- Only change what we send when someone is moving, so standing still stays exactly the same
+									local selfVel = root.AssemblyLinearVelocity
+									local otherVel = v.RootPart.AssemblyLinearVelocity
+									local moving = Vector3.new(selfVel.X, 0, selfVel.Z).Magnitude > 2 or Vector3.new(otherVel.X, 0, otherVel.Z).Magnitude > 2
+									if LagComp.Enabled or MoveFix.Enabled then
 										-- The server checks us from where it last saw us (70-110ms ago) against where the target really is,
 										-- and allows a bit past the sword's reach
 										local nowClock = os.clock()
@@ -25739,13 +25750,24 @@ run(function()
 										-- Plan from our last hit. The target's last-damage stamp only counts when it is
 										-- close to ours, so someone else hitting the same target doesn't slow us down.
 										local lastHit = v.Character and tonumber(v.Character:GetAttribute('LastDamageTakenTime')) or 0
-										-- If our last hit never got stamped (a ghost), stop trusting our guess and go from the real stamp
-										if predLast > 0 and serverNow > predLast + 0.25 and lastHit < predLast - tickLen * 3 then
-											predLast = lastHit
+										-- Missed hit check: if our hit should be showing by now but the target's stamp never moved,
+										-- it got rejected, so send the next one right away instead of waiting a whole sword cooldown
+										if pendingHit then
+											if pendingHit.char ~= v.Character then
+												pendingHit = nil
+											elseif lastHit > pendingHit.before + 0.001 then
+												stampTrust[v.Character] = true
+												pendingHit = nil
+											elseif ResendMiss.Enabled and moving and stampTrust[v.Character] and not secondAt and serverNow > pendingHit.due + pingAhead * 2 + 0.05 then
+												-- Only while moving: standing still already gets every hit, and a resend there just delays the next one
+												pendingHit = nil
+												predLast = lastHit
+											end
 										end
-										-- Plan from whichever is later: the real stamp or our guess. Using the real stamp whenever
-										-- it is newer stops our guess from drifting early over time (the slow ghosting).
-										local base = math.max(lastHit, predLast)
+										local base = predLast
+										if lastHit > 0 and (predLast == 0 or math.abs(lastHit - predLast) <= tickLen * 3) then
+											base = math.max(lastHit, predLast)
+										end
 										local swordSpeed = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
 										local hitGap = (HitGap.Value / 1000) * (swordSpeed / 0.3)
 										-- Frame we want the hit stamped on (285 ms = 17 frames). Aim to arrive half a frame
@@ -25787,6 +25809,7 @@ run(function()
 											-- Queue the backup to arrive one server frame after the 1st.
 											secondAt = sent and (math.max(arriveAt, serverNow + ahead) + tickLen) or nil
 											if sent then
+												pendingHit = {char = v.Character, before = lastHit, due = secondAt}
 												store.attackReach = (delta.Magnitude * 100) // 1 / 100
 												store.attackReachUpdate = tick() + 1
 												else
@@ -26159,6 +26182,16 @@ run(function()
 		Visible = false
 	})
 	Face = Killaura:CreateToggle({Name = 'Face target'})
+	MoveFix = Killaura:CreateToggle({
+		Name = 'Moving hits fix',
+		Default = true,
+		Tooltip = 'Sends where the server sees you and the target.\nStanding still works the same as before.'
+	})
+	ResendMiss = Killaura:CreateToggle({
+		Name = 'Resend misses',
+		Default = true,
+		Tooltip = 'Resends right away when a hit does not show up on the target.'
+	})
 	LagComp = Killaura:CreateToggle({
 		Name = 'Lag compensation (test)',
 		Tooltip = 'Off = the timing that got 36 on the dummy.\nOn = sends where the server sees you and the target (like catsix).\nOnly turn on to test against moving players.'
