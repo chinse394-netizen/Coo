@@ -25404,19 +25404,6 @@ run(function()
 				local pendingHit = nil
 				-- Targets whose damage stamp we've seen move after our hit, so a stamp that doesn't move means a miss
 				local stampTrust = setmetatable({}, {__mode = 'k'})
-				-- Last time you or the target were moving. Standing still uses the plain 36-hit way;
-				-- moving tricks only turn on while moving (and for 0.4s after, so they don't flicker)
-				local lastMoveAt = 0
-				-- The server takes at most 300 SwordHit events a minute (the game's default limit).
-				-- Count what we sent in the last minute so long fights never run out mid-fight.
-				local sendTimes = {}
-				local function sentLastMinute()
-					local clock = os.clock()
-					while sendTimes[1] and clock - sendTimes[1] > 61 do
-						table.remove(sendTimes, 1)
-					end
-					return #sendTimes
-				end
 				-- Smoothed frame time and ping, used to send each hit early by the right amount.
 				local frameDt = 1 / 60
 				local pingAhead = 0.035
@@ -25725,10 +25712,7 @@ run(function()
 									-- Only change what we send when someone is moving, so standing still stays exactly the same
 									local selfVel = root.AssemblyLinearVelocity
 									local otherVel = v.RootPart.AssemblyLinearVelocity
-									if Vector3.new(selfVel.X, 0, selfVel.Z).Magnitude > 2 or Vector3.new(otherVel.X, 0, otherVel.Z).Magnitude > 2 then
-										lastMoveAt = os.clock()
-									end
-									local moving = os.clock() - lastMoveAt < 0.4
+									local moving = Vector3.new(selfVel.X, 0, selfVel.Z).Magnitude > 2 or Vector3.new(otherVel.X, 0, otherVel.Z).Magnitude > 2
 									if LagComp.Enabled or MoveFix.Enabled then
 										-- The server checks us from where it last saw us (70-110ms ago) against where the target really is,
 										-- and allows a bit past the sword's reach
@@ -25765,7 +25749,6 @@ run(function()
 												-- Keep the local sword controller's attack timestamp in sync
 												-- with the remote request for faster client hit registration.
 												bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
-												table.insert(sendTimes, os.clock())
 												AttackRemote:FireServer({
 													weapon = sword.tool,
 													chargedAttack = {chargeRatio = 0},
@@ -25794,7 +25777,7 @@ run(function()
 											elseif lastHit > pendingHit.before + 0.001 then
 												stampTrust[v.Character] = true
 												pendingHit = nil
-											elseif ResendMiss.Enabled and moving and stampTrust[v.Character] and not secondAt and sentLastMinute() < 270 and serverNow > pendingHit.due + pingAhead * 2 + 0.05 then
+											elseif ResendMiss.Enabled and moving and stampTrust[v.Character] and not secondAt and serverNow > pendingHit.due + pingAhead * 2 + 0.05 then
 												-- Only while moving: standing still already gets every hit, and a resend there just delays the next one
 												pendingHit = nil
 												predLast = lastHit
@@ -25809,12 +25792,6 @@ run(function()
 										-- Frame we want the hit stamped on (285 ms = 17 frames). Aim to arrive half a frame
 										-- before it, so the server handles it on exactly that frame and never a frame late.
 										local gapTicks = math.max(math.floor(hitGap / tickLen + 0.001), 1)
-										-- Only after about 37s of nonstop hitting in one minute: stop backup events and use 18 frames
-										-- (always accepted) so the server's 300 a minute never runs out. Normal fights and tests stay at full speed
-										local lowRoom = sentLastMinute() >= 270
-										if lowRoom then
-											gapTicks += 1
-										end
 										local stampAt = base + gapTicks * tickLen
 										local arriveAt = stampAt - tickLen * 0.5
 										-- Read ping twice a second: half the round trip is the time a packet takes to reach the server.
@@ -25833,9 +25810,7 @@ run(function()
 										-- got rejected, this one lands on the next frame and still counts.
 										if secondAt and serverNow >= secondAt - ahead then
 											secondAt = nil
-											if not lowRoom then
-												sendHit()
-											end
+											sendHit()
 										end
 										if serverNow >= arriveAt - ahead then
 											predLast = math.max(stampAt, serverNow + pingAhead)
