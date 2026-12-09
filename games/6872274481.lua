@@ -25201,6 +25201,7 @@ run(function()
 	local FastHits
 	local FastSwapDelay
 	local FastRange
+	local FastDebug
 	local SilentFace
 	local oldFpsCap
 	local AngleSlider
@@ -25425,6 +25426,14 @@ run(function()
 				end)
 
 				-- Fast hits state
+				local lastReport = {}
+				-- Shows why a fast-hit shot did or didn't go through (each message at most every 2s)
+				local function fastReport(text)
+					if FastDebug and FastDebug.Enabled and tick() - (lastReport[text] or 0) > 2 then
+						lastReport[text] = tick()
+						notif('Fast hits', text, 3)
+					end
+				end
 				local projReady = {}
 				local swapping = false
 				local shotIndex = 0
@@ -25504,6 +25513,7 @@ run(function()
 							if #workspace:GetPartBoundsInBox(CFrame.new(last:Lerp(position, step / steps)), Vector3.new(3, 1, 3), overlap) > 0 then
 								watcher:Disconnect()
 								local hitRemote = getRemote('ProjectileHit')
+								fastReport('Hit reported to the server')
 								pcall(function()
 									if hitRemote.SendToServer then
 										hitRemote:SendToServer(id, character)
@@ -25547,6 +25557,7 @@ run(function()
 					hitRay.FilterDescendantsInstances = ignore
 					local aim, _, flightTime = prediction.SolveTrajectory(launch, speed, gravity, targetRoot.Position + lead, vel, workspace.Gravity, ent.HipHeight or 2, ent.Jumping and 42.6 or nil, hitRay)
 					if not aim then
+						fastReport('Could not aim '..shot.item.itemType..' at the target')
 						return false
 					end
 					local velocity = (aim - launch).Unit * speed
@@ -25554,17 +25565,29 @@ run(function()
 					watchShot(id, launch, velocity, gravity, ent, shot.meta.lifetimeSec)
 					local fireRemote = getRemote(remotes.FireProjectile)
 					if not fireRemote then
+						fastReport('Projectile remote not found')
 						return false
 					end
 					task.spawn(function()
 						pcall(function()
-							fireRemote.instance:InvokeServer(shot.tool, shot.ammo, shot.proj, launch, origin, velocity, id, {
+							local result = fireRemote.instance:InvokeServer(shot.tool, shot.ammo, shot.proj, launch, origin, velocity, id, {
 								shotId = makeId(8),
 								drawDurationSec = math.max(1, shot.src.maxStrengthChargeSec or 0)
-							}, workspace:GetServerTimeNow() - (pingAhead * 2) / 10)
-						end)
-					end)
-					return true
+									}, workspace:GetServerTimeNow() - (pingAhead * 2) / 10)
+									-- Tell us what the server said
+									local accepted = result
+									if type(result) == 'table' then
+										accepted = result.accepted
+									end
+									if accepted then
+										fastReport('Shot accepted: '..shot.item.itemType)
+									else
+										local inHand = store.hand and store.hand.tool == shot.tool
+										fastReport('Server rejected '..shot.item.itemType..' (holding it: '..tostring(inHand)..'). Try a bigger swap delay.')
+									end
+								end)
+							end)
+							return true
 				end
 				local lastTool
 				local lastErrorWarn = 0
@@ -25712,6 +25735,9 @@ run(function()
 												local swapTime = FastSwapDelay.Value / 1000
 												if nextSend - workspace:GetServerTimeNow() > swapTime + 0.03 then
 													local shots = getFastShots()
+													if #shots == 0 then
+														fastReport('No crossbow, bow, fireball, snowball or other projectile in your inventory')
+													end
 													if #shots > 0 then
 														shotIndex = shotIndex % #shots + 1
 														local shot = shots[shotIndex]
@@ -25906,6 +25932,11 @@ run(function()
 		Default = 50,
 		Suffix = 'ms',
 		Tooltip = 'How long to hold the projectile before firing.\nRaise it if shots don\'t go through.'
+	})
+	FastDebug = Killaura:CreateToggle({
+		Name = 'Fast hits messages',
+		Default = true,
+		Tooltip = 'Shows on screen why a fast-hit shot did or did not go through.'
 	})
 	FastRange = Killaura:CreateSlider({
 		Name = 'Fast hits range',
