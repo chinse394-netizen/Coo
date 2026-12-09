@@ -25537,9 +25537,16 @@ run(function()
 				local function fireShot(shot, ent)
 					local root = entitylib.character.RootPart
 					local targetRoot = (ent.Character and ent.Character.PrimaryPart) or ent.RootPart
-					local origin = root.Position
-					local bowConst = type(bedwars.BowConstantsTable) == 'table' and bedwars.BowConstantsTable or {RelX = 0.8, RelY = -0.6, RelZ = 0}
-					local launch = (CFrame.new(origin, targetRoot.Position) * CFrame.new(-(bowConst.RelX or 0), -(bowConst.RelY or 0), -(bowConst.RelZ or 0))).Position
+					-- Launch from where the game itself launches this weapon (same as Coo's AutoShoot)
+					local origin = root.Position + Vector3.new(0, 1.5, 0)
+					pcall(function()
+						local native = bedwars.ProjectileController:getLaunchPosition(shot.tool)
+						if typeof(native) == 'Vector3' then
+							origin = native
+						end
+					end)
+					local spawnOffset = shot.src.fromPositionOffset
+					local launch = origin + (typeof(spawnOffset) == 'Vector3' and spawnOffset or Vector3.zero)
 					local speed = shot.meta.launchVelocity
 					local gravity = shot.meta.gravitationalAcceleration or 196.2
 					local vel = targetRoot.AssemblyLinearVelocity
@@ -25561,7 +25568,11 @@ run(function()
 						return false
 					end
 					local velocity = (aim - launch).Unit * speed
-					local id = makeId(8)
+					local id = httpService:GenerateGUID(true)
+					-- Draw the shot on our screen (the server doesn't send our own shot back to us)
+					pcall(function()
+						bedwars.ProjectileController:createLocalProjectile(shot.meta, shot.proj, shot.proj, launch, id, velocity, {drawDurationSeconds = 1})
+					end)
 					watchShot(id, launch, velocity, gravity, ent, shot.meta.lifetimeSec)
 					local fireRemote = getRemote(remotes.FireProjectile)
 					if not fireRemote then
@@ -25570,10 +25581,12 @@ run(function()
 					end
 					task.spawn(function()
 						pcall(function()
-							local result = fireRemote.instance:InvokeServer(shot.tool, shot.ammo, shot.proj, launch, origin, velocity, id, {
-								shotId = makeId(8),
-								drawDurationSec = math.max(1, shot.src.maxStrengthChargeSec or 0)
-									}, workspace:GetServerTimeNow() - (pingAhead * 2) / 10)
+							local draw = math.max(1, shot.src.maxStrengthChargeSec or 0)
+							local result = fireRemote.instance:InvokeServer(shot.tool, shot.proj, shot.proj, launch, origin, velocity, id, {
+								drawDurationSeconds = draw,
+								drawDurationSec = draw,
+								shotId = httpService:GenerateGUID(false)
+							}, workspace:GetServerTimeNow() - 0.045)
 									-- Tell us what the server said
 									local accepted = result
 									if type(result) == 'table' then
