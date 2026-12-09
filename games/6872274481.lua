@@ -25431,6 +25431,8 @@ run(function()
 				local function fastReport(text)
 					if FastDebug and FastDebug.Enabled and tick() - (lastReport[text] or 0) > 2 then
 						lastReport[text] = tick()
+						-- Also goes to the F9 console in case notifications are off
+						warn('[Fast hits] '..text)
 						notif('Fast hits', text, 3)
 					end
 				end
@@ -25756,13 +25758,17 @@ run(function()
 															swapping = true
 															local swordTool = sword.tool
 															task.spawn(function()
-																pcall(function()
+																fastReport('Swapping to '..shot.item.itemType)
+																local ok, err = pcall(function()
 																	-- Same as catsix: hold the projectile, fire, then go back to the sword
 																	switchItem(shot.tool, swapTime)
 																	if entitylib.isAlive and v.RootPart and v.RootPart.Parent then
 																		fireShot(shot, v)
 																	end
 																end)
+																if not ok then
+																	fastReport('Error: '..tostring(err))
+																end
 																switchItem(swordTool, 0.05)
 																swapping = false
 															end)
