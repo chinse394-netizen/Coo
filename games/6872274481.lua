@@ -25404,6 +25404,9 @@ run(function()
 				local pendingHit = nil
 				-- Targets whose damage stamp we've seen move after our hit, so a stamp that doesn't move means a miss
 				local stampTrust = setmetatable({}, {__mode = 'k'})
+				-- Last time you or the target were moving. Standing still uses the plain 36-hit way;
+				-- moving tricks only turn on while moving (and for 0.4s after, so they don't flicker)
+				local lastMoveAt = 0
 				-- The server takes at most 300 SwordHit events a minute (the game's default limit).
 				-- Count what we sent in the last minute so long fights never run out mid-fight.
 				local sendTimes = {}
@@ -25715,8 +25718,11 @@ run(function()
 									-- Only change what we send when someone is moving, so standing still stays exactly the same
 									local selfVel = root.AssemblyLinearVelocity
 									local otherVel = v.RootPart.AssemblyLinearVelocity
-									local moving = Vector3.new(selfVel.X, 0, selfVel.Z).Magnitude > 2 or Vector3.new(otherVel.X, 0, otherVel.Z).Magnitude > 2
-									if LagComp.Enabled or MoveFix.Enabled then
+									if Vector3.new(selfVel.X, 0, selfVel.Z).Magnitude > 2 or Vector3.new(otherVel.X, 0, otherVel.Z).Magnitude > 2 then
+										lastMoveAt = os.clock()
+									end
+									local moving = os.clock() - lastMoveAt < 0.4
+									if LagComp.Enabled or (MoveFix.Enabled and moving) then
 										-- The server checks us from where it last saw us (70-110ms ago) against where the target really is,
 										-- and allows a bit past the sword's reach
 										local nowClock = os.clock()
@@ -25797,7 +25803,7 @@ run(function()
 										-- before it, so the server handles it on exactly that frame and never a frame late.
 										local gapTicks = math.max(math.floor(hitGap / tickLen + 0.001), 1)
 										-- Low on room (long fight): stop backup events and use 18 frames, which the server always takes
-										local lowRoom = sentLastMinute() >= 240
+										local lowRoom = sentLastMinute() >= 260
 										if lowRoom then
 											gapTicks += 1
 										end
@@ -25912,7 +25918,7 @@ run(function()
 						end
 
 						local faceRoot = attacked[1] and attacked[1].Entity.RootPart
-						silentFacePart = (SilentFace.Enabled or MoveFix.Enabled) and not Face.Enabled and attacked[1] and attacked[1].Check == BoxAttackColor and faceRoot or nil
+						silentFacePart = (SilentFace.Enabled or (MoveFix.Enabled and os.clock() - lastMoveAt < 0.4)) and not Face.Enabled and attacked[1] and attacked[1].Check == BoxAttackColor and faceRoot or nil
 						if Face.Enabled and faceRoot and root then
 							local vec = faceRoot.Position * Vector3.new(1, 0, 1)
 							root.CFrame = CFrame.lookAt(root.Position, Vector3.new(vec.X, root.Position.Y + 0.001, vec.Z))
