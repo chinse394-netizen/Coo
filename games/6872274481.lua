@@ -1045,16 +1045,39 @@ run(function()
 		return ind and tab[ind + 1] or ''
 	end
 
+	-- Real remote names from the current game client, used when reading them from the game's code fails
+	local remoteFallbacks = {
+		BeePickup = 'PickUpBee',
+		CannonLaunch = 'LaunchSelfFromCannon',
+		ConsumeBattery = 'ConsumeBattery',
+		ConsumeSoul = 'ConsumeGrimReaperSoul',
+		ConsumeTreeOrb = 'ConsumeTreeOrb',
+		DepositPinata = 'DepositCoins',
+		DragonBreath = 'DragonBreath',
+		DragonEndFly = 'VoidDragonEndFlying',
+		DragonFly = 'DragonFlap',
+		FireProjectile = 'ProjectileFire',
+		GuitarHeal = 'PlayGuitar',
+		HannahKill = 'HannahPromptTrigger',
+		HarvestCrop = 'CropHarvest',
+		MinerDig = 'DestroyPetrifiedPlayer',
+		PickupMetal = 'CollectCollectableEntity',
+		SummonerClawAttack = 'SummonerClawAttackRequest',
+		WarlockTarget = 'WarlockLinkTarget'
+	}
+
 	for i, v in remoteNames do
+		local remote = ''
 		if v and type(v) == 'function' then
-			local remote = dumpRemote(debug.getconstants(v))
-			if remote == '' then
-				notif('Vape', 'Failed to grab remote ('..i..')', 10, 'alert')
-			end
-			remotes[i] = remote
-		else
+			remote = dumpRemote(debug.getconstants(v))
+		end
+		if remote == '' and remoteFallbacks[i] then
+			remote = remoteFallbacks[i]
+		end
+		if remote == '' then
 			notif('Vape', 'Failed to grab remote ('..i..')', 10, 'alert')
 		end
+		remotes[i] = remote
 	end
 
 	OldBreak = bedwars.BlockController.isBlockBreakable
@@ -3184,7 +3207,12 @@ run(function()
 			return lplr:GetNetworkPing()
 		end)
 		if pingOk and type(ping) == 'number' then
-			pingLead = math.clamp(ping * (PingComp.Value / 100), 0, 0.35)
+			if usingAimlib then
+				-- aimlib already leads by our ping inside its solver; 100% = just that, the slider only adds or removes on top
+				pingLead = math.clamp(ping * ((PingComp.Value - 100) / 100), -0.15, 0.35)
+			else
+				pingLead = math.clamp(ping * (PingComp.Value / 100), 0, 0.35)
+			end
 		end
 		local leadOffset = Vector3.new(velUsed.X, 0, velUsed.Z) * pingLead
 		local function aimAt(point, arc)
@@ -3287,6 +3315,18 @@ run(function()
 			targetinfo.Targets[plr] = tick() + 1
 		end
 
+		-- Tell aimlib we shot at them, so it can measure our real delay and spread from the result
+		if usingAimlib then
+			pcall(prediction.trackShot, plr.RootPart)
+			pcall(function()
+				local push = meta.knockback
+				local dir = bedwars.KnockbackUtil.getDirection(plr.RootPart.Position, origin)
+				if dir.Magnitude > 0 and not (push and push.disabled) then
+					prediction.expectkb(plr.RootPart, workspace:GetServerTimeNow() + flightTime, bedwars.KnockbackUtil.calculateKnockbackVelocity(dir, 1, push), push)
+				end
+			end)
+		end
+
 		return (calc - spawnPos).Unit * projSpeed
 	end
 
@@ -3298,6 +3338,36 @@ run(function()
 					runFOVCircle(true)
 				end
 				SilentAim:Clean(watchTargets())
+				-- Feed aimlib our hits and every knockback, so its prediction learns like catsix's does
+				if usingAimlib then
+					SilentAim:Clean(vapeEvents.EntityDamageEvent.Event:Connect(function(damageTable)
+						local character = damageTable.entityInstance
+						if typeof(character) ~= 'Instance' then
+							return
+						end
+						local root = character:IsA('Model') and character.PrimaryPart or character:IsA('BasePart') and character or nil
+						if not root then
+							return
+						end
+						local push = damageTable.knockbackMultiplier
+						if not (push and push.disabled) then
+							pcall(function()
+								local impulse
+								if damageTable.fromPosition then
+									local dir = bedwars.KnockbackUtil.getDirection(root.Position, damageTable.fromPosition)
+									if dir.Magnitude > 0 then
+										impulse = bedwars.KnockbackUtil.calculateKnockbackVelocity(dir, 1, push)
+									end
+								end
+								prediction.markKnockback(character, push, impulse)
+							end)
+						end
+						local from = damageTable.fromEntity
+						if from == lplr.Character or from == lplr then
+							pcall(prediction.reportHit, root)
+						end
+					end))
+				end
 				if not namecallHooked then
 					if not (hookmetamethod and newcclosure and getnamecallmethod) then
 						notif('SilentAim', 'Your executor does not support native namecall hooks.', 5, 'warning')
@@ -3396,7 +3466,7 @@ run(function()
 		Max = 300,
 		Default = 100,
 		Suffix = '%',
-		Tooltip = 'How much of your ping to lead moving targets by.\nRaise it if shots land behind them, lower it if they land in front.'
+		Tooltip = 'Ping lead. 100% = the aim library\'s own ping lead.\nRaise it if shots land behind them, lower it if they land in front.'
 	})
 
 	SAFOVCircle = SilentAim:CreateToggle({
@@ -8078,12 +8148,14 @@ run(function()
 				if plr then
 					local calc = prediction.SolveTrajectory(origin, 100, 20, plr.RootPart.Position, plr.RootPart.Velocity, workspace.Gravity, plr.HipHeight, plr.Jumping and 42.6 or nil)
 	
-					if calc then
-						for i, v in debug.getstack(2) do
-							if v == dir then
-								debug.setstack(2, i, CFrame.lookAt(origin, calc).LookVector)
+					if calc and debug.getstack and debug.setstack then
+						pcall(function()
+							for i, v in debug.getstack(2) do
+								if v == dir then
+									debug.setstack(2, i, CFrame.lookAt(origin, calc).LookVector)
+								end
 							end
-						end
+						end)
 					end
 				end
 	
@@ -8123,13 +8195,13 @@ run(function()
 			end)
 		end,
 		dragon_slayer = function()
-			kitCollection('KaliyahPunchInteraction', function(v)
-				bedwars.DragonSlayerController:deleteEmblem(v)
-				bedwars.DragonSlayerController:playPunchAnimation(Vector3.zero)
-				bedwars.Client:Get(remotes.KaliyahPunch):SendToServer({
-					target = v
-				})
-			end, 18, true)
+			-- The punch is an ability now: the game picks the marked target itself
+			repeat
+				if entitylib.isAlive and bedwars.AbilityController:canUseAbility('dragon_slayer_punch', {disableBlockedAbilityAlert = true}) then
+					bedwars.AbilityController:useAbility('dragon_slayer_punch')
+				end
+				task.wait(0.1)
+			until not AutoKit.Enabled
 		end,
 		farmer_cletus = function()
 			kitCollection('HarvestableCrop', function(v)
@@ -8182,7 +8254,7 @@ run(function()
 		end,
 		jailor = function()
 			kitCollection('jailor_soul', function(v)
-				bedwars.JailorController:collectEntity(lplr, v, 'JailorSoul')
+				bedwars.CollectableEntityController:collectEntity(lplr, v, v.Name)
 			end, 20, false)
 		end,
 		grim_reaper = function()
@@ -8234,9 +8306,11 @@ run(function()
 		end,
 		pinata = function()
 			notif('AutoKit','please note lucia now has a range check now.',6,"warning")
-			kitCollection(lplr.Name..':pinata', function(v)
-				if getItem('candy') then
-					bedwars.Client:Get('DepositCoins'):CallServer(v)
+			-- Pinatas are tagged 'piggy-bank' now; only feed ours
+			kitCollection('piggy-bank', function(v)
+				local owner = v:GetAttribute('PlacedByUserId')
+				if getItem('candy') and (owner == nil or owner == lplr.UserId) then
+					bedwars.Client:Get(remotes.DepositPinata ~= '' and remotes.DepositPinata or 'DepositCoins'):CallServer(v)
 				end
 			end, 6, true)
 		end,
@@ -8279,7 +8353,7 @@ run(function()
 			local flapped
 	
 			bedwars.VoidDragonController.flapWings = function(self)
-				if not flapped and bedwars.Client:Get(remotes.DragonFly):CallServer() then
+				if not flapped and bedwars.Client:Get(remotes.DragonFly):CallServer({player = lplr}) then
 					local modifier = bedwars.SprintController:getMovementStatusModifier():addModifier({
 						blockSprint = true,
 						constantSpeedMultiplier = 2
@@ -8344,7 +8418,7 @@ run(function()
 		wizard = function()
 			repeat
 				local ability = lplr:GetAttribute('WizardAbility')
-				if ability and bedwars.AbilityController:canUseAbility(ability) then
+				if ability and bedwars.AbilityController:canUseAbility(ability, {disableBlockedAbilityAlert = true}) then
 					local plr = entitylib.EntityPosition({
 						Range = 50,
 						Part = 'RootPart',
@@ -8367,8 +8441,13 @@ run(function()
 		Function = function(callback)
 			if callback then
 				repeat task.wait() until store.equippedKit ~= '' and store.matchState ~= 0 or (not AutoKit.Enabled)
-				if AutoKit.Enabled and AutoKitFunctions[store.equippedKit] and Toggles[store.equippedKit].Enabled then
-					AutoKitFunctions[store.equippedKit]()
+				local kit = store.equippedKit
+				if AutoKit.Enabled and AutoKitFunctions[kit] and Toggles[kit] and Toggles[kit].Enabled then
+					-- Errors in one kit shouldn't kill the module silently
+					local ok, err = pcall(AutoKitFunctions[kit])
+					if not ok and AutoKit.Enabled then
+						notif('AutoKit', kit..' failed: '..tostring(err), 8, 'alert')
+					end
 				end
 			end
 		end,
@@ -8379,12 +8458,17 @@ run(function()
 	for i in AutoKitFunctions do
 		table.insert(sortTable, i)
 	end
+	-- Use the kit's in-game name, or its id if the game no longer lists it
+	local function kitName(id)
+		local meta = bedwars.BedwarsKitMeta[id]
+		return meta and meta.name or id
+	end
 	table.sort(sortTable, function(a, b)
-		return bedwars.BedwarsKitMeta[a].name < bedwars.BedwarsKitMeta[b].name
+		return kitName(a) < kitName(b)
 	end)
 	for _, v in sortTable do
 		Toggles[v] = AutoKit:CreateToggle({
-			Name = bedwars.BedwarsKitMeta[v].name,
+			Name = kitName(v),
 			Default = true
 		})
 	end
@@ -19635,103 +19719,6 @@ run(function()
 end)
 
 run(function()
-    local LootTP
-    local Height
-    local Network
-    local FrozenItems = {}
-    local EnabledTime = 0
-    
-    LootTP = vape.Categories.Utility:CreateModule({
-        Name = 'LootTP',
-        Function = function(callback)
-            if callback then
-                EnabledTime = tick()
-                local items = collection('ItemDrop', LootTP)
-                repeat
-                    if entitylib.isAlive then
-                        local localPosition = entitylib.character.HumanoidRootPart.Position
-                        
-                        for _, v in items do
-                            local dropTime = v:GetAttribute('ClientDropTime') or 0
-                            
-                            -- Only process items dropped AFTER module was enabled
-                            if dropTime >= EnabledTime then
-                                if isnetworkowner(v) and Network.Enabled and entitylib.character.Humanoid.Health > 0 then
-                                    -- Teleport item to frozen height immediately
-                                    if not FrozenItems[v] then
-                                        local voidHeight = Height.Value
-                                        local targetPosition = Vector3.new(v.Position.X, voidHeight, v.Position.Z)
-                                        
-                                        v.CFrame = CFrame.new(targetPosition)
-                                        v.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
-                                        
-                                        FrozenItems[v] = targetPosition
-                                    else
-                                        -- Keep item frozen at height
-                                        v.CFrame = CFrame.new(FrozenItems[v])
-                                        v.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
-                                    end
-                                end
-                            end
-                        end
-                    end
-                    task.wait(0.1)
-                until not LootTP.Enabled
-                
-                -- When disabled, teleport all frozen items to player and pick them up
-                if entitylib.isAlive then
-                    for item, _ in pairs(FrozenItems) do
-                        if item and item.Parent then
-                            task.spawn(function()
-                                local playerHumanoid = entitylib.character.HumanoidRootPart
-                                if playerHumanoid then
-                                    item.CFrame = CFrame.new(playerHumanoid.Position)
-                                end
-                                
-                                task.wait(0.05)
-                                
-                                bedwars.Client:Get(remotes.PickupItem):CallServerAsync({
-                                    itemDrop = item
-                                }):andThen(function(suc)
-                                    if suc and bedwars.SoundList then
-                                        bedwars.SoundManager:playSound(bedwars.SoundList.PICKUP_ITEM_DROP)
-                                        local sound = bedwars.ItemMeta[item.Name].pickUpOverlaySound
-                                        if sound then
-                                            bedwars.SoundManager:playSound(sound, {
-                                                position = item.Position,
-                                                volumeMultiplier = 0.9
-                                            })
-                                        end
-                                    end
-                                end)
-                            end)
-                        end
-                    end
-                end
-                
-                FrozenItems = {}
-            end
-        end,
-        Tooltip = 'Freezes dropped items at set height, teleports to you when disabled'
-    })
-    
-    Height = LootTP:CreateSlider({
-        Name = 'Void Height',
-        Min = -500,
-        Max = -50,
-        Default = -200,
-        Suffix = function(val) 
-            return val == 1 and 'stud' or 'studs' 
-        end
-    })
-    
-    Network = LootTP:CreateToggle({
-        Name = 'Network TP',
-        Default = true
-    })
-end)
-
-run(function()
     local HiveProtector
     local HiveProtectRange
     local HiveLayers
@@ -25203,6 +25190,7 @@ run(function()
 	local FastRange
 	local FastDebug
 	local SilentFace
+	local LagComp
 	local oldFpsCap
 	local AngleSlider
 	local MaxTargets
@@ -25405,8 +25393,49 @@ run(function()
 				-- Silent face: face the target only in what the server sees, put our real turn back before drawing
 				local silentFacePart
 				local savedRot
+
+				-- Lag compensation (same numbers as catsix): where the server thinks we are and where the target really is
+				local trailTimes, trailPositions = {}, {}
+				local function trackTrail(position, now)
+					local count = #trailTimes
+					if count > 0 and now - trailTimes[count] > 0.25 then
+						table.clear(trailTimes)
+						table.clear(trailPositions)
+					end
+					table.insert(trailTimes, now)
+					table.insert(trailPositions, position)
+					while #trailTimes > 2 and now - trailTimes[2] >= 0.3 do
+						table.remove(trailTimes, 1)
+						table.remove(trailPositions, 1)
+					end
+				end
+				local function trailAt(moment, fallback)
+					local count = #trailTimes
+					if count == 0 then
+						return fallback
+					end
+					if moment <= trailTimes[1] then
+						return trailPositions[1]
+					end
+					for i = count, 2, -1 do
+						if trailTimes[i - 1] <= moment then
+							local span = trailTimes[i] - trailTimes[i - 1]
+							local alpha = span > 0 and (moment - trailTimes[i - 1]) / span or 1
+							return trailPositions[i - 1]:Lerp(trailPositions[i], math.clamp(alpha, 0, 1))
+						end
+					end
+					return trailPositions[count]
+				end
+				local function lagOffset(velocity, lag)
+					local offset = velocity * lag
+					return offset.Magnitude > 8 and offset.Unit * 8 or offset
+				end
+
 				local faceConn = runService.Heartbeat:Connect(function()
 					local root = entitylib.isAlive and entitylib.character.RootPart
+					if root then
+						trackTrail(root.Position, os.clock())
+					end
 					if root and silentFacePart and silentFacePart.Parent then
 						local flat = Vector3.new(silentFacePart.Position.X - root.Position.X, 0, silentFacePart.Position.Z - root.Position.Z)
 						if flat.Magnitude > 0.1 then
@@ -25646,8 +25675,29 @@ run(function()
 									-- Keep the remote within the range the currently equipped sword
 									-- advertises. Drawing/target selection may extend farther, but firing
 									-- beyond this point produces a local swing with no server damage.
-									local serverRange = math.min(AttackRange.Value, tonumber(meta.sword.attackRange) or 14.4)
-									if delta.Magnitude > serverRange then continue end
+									local reach = tonumber(meta.sword.attackRange) or 14.4
+									local serverRange = math.min(AttackRange.Value, reach)
+									local claimSelf, claimTarget, claimDir
+									if LagComp.Enabled then
+										-- The server checks us from where it last saw us (70-110ms ago) against where the target really is,
+										-- and allows a bit past the sword's reach
+										local nowClock = os.clock()
+										local selfLow = trailAt(nowClock - 0.07, selfpos)
+										local selfHigh = trailAt(nowClock - 0.11, selfpos)
+										local selfRef = trailAt(nowClock - 0.09, selfpos)
+										local seen = ((v.Character and v.Character.PrimaryPart) or v.RootPart).Position
+										local targetVel = v.RootPart.AssemblyLinearVelocity
+										local reference = seen - lagOffset(targetVel, 0.12)
+										local serverDistance = math.max((seen - selfLow).Magnitude, (seen - selfHigh).Magnitude, (reference - selfLow).Magnitude, (reference - selfHigh).Magnitude)
+										if serverDistance > math.min(AttackRange.Value, reach + 3.2) then continue end
+										-- Claim to stand just inside reach of the target, on the line from where the server has us
+										claimTarget = seen - lagOffset(targetVel, 0.05)
+										local claimDelta = claimTarget - selfRef
+										claimDir = claimDelta.Magnitude > 0.001 and claimDelta.Unit or Vector3.new(0, -1, 0)
+										claimSelf = claimTarget - claimDir * math.min(claimDelta.Magnitude, reach - 1)
+									elseif delta.Magnitude > serverRange then
+										continue
+									end
 
 									local actualRoot = (v.Character and v.Character.PrimaryPart) or v.RootPart
 									local now = os.clock()
@@ -25658,8 +25708,9 @@ run(function()
 									if AttackRemote and actualRoot and holdingSword and targetAlive and not swapping and not isFuryPotionInUse() then
 										local function sendHit()
 											return pcall(function()
-												local currentPosition = actualRoot.Position
-												local currentDirection = CFrame.lookAt(selfpos, currentPosition).LookVector
+												local currentPosition = claimTarget or actualRoot.Position
+												local sendSelf = claimSelf or selfpos
+												local currentDirection = claimDir or CFrame.lookAt(sendSelf, currentPosition).LookVector
 												-- Keep the local sword controller's attack timestamp in sync
 												-- with the remote request for faster client hit registration.
 												bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
@@ -25669,11 +25720,11 @@ run(function()
 													entityInstance = v.Character,
 													validate = {
 														raycast = {
-															cameraPosition = {value = selfpos},
+															cameraPosition = {value = sendSelf},
 															cursorDirection = {value = currentDirection}
 														},
 														targetPosition = {value = currentPosition},
-														selfPosition = {value = selfpos}
+														selfPosition = {value = sendSelf}
 													}
 												})
 											end)
@@ -26103,6 +26154,11 @@ run(function()
 		Visible = false
 	})
 	Face = Killaura:CreateToggle({Name = 'Face target'})
+	LagComp = Killaura:CreateToggle({
+		Name = 'Lag compensation',
+		Default = true,
+		Tooltip = 'Sends where the server sees you and the target (like catsix),\nso hits land on moving players and reach goes past the sword range.'
+	})
 	SilentFace = Killaura:CreateToggle({
 		Name = 'Silent face',
 		Tooltip = 'Faces the target only for the server (not on your screen),\nso hits don\'t ghost while you move around.'
@@ -27859,432 +27915,5 @@ run(function()
 		Name = 'Show info',
 		Default = true,
 		Tooltip = 'Shows what the bot is doing and its target\'s weak spots.'
-	})
-end)
-
-run(function()
-	local WeaknessFinder
-	local Notify
-	local ShowPanel
-	local stats = {}
-	local reported = {}
-	local panelGui
-	local panelLabel
-	local nextReport = 0
-
-	local rayParams = RaycastParams.new()
-	rayParams.FilterType = Enum.RaycastFilterType.Exclude
-
-	-- Rays ignore every character and the camera
-	local function refreshFilter()
-		local ignore = {gameCamera}
-		for _, plr in playersService:GetPlayers() do
-			if plr.Character then
-				table.insert(ignore, plr.Character)
-			end
-		end
-		rayParams.FilterDescendantsInstances = ignore
-	end
-
-	local function groundBelow(pos, depth)
-		return workspace:Raycast(pos, Vector3.new(0, -depth, 0), rayParams) ~= nil
-	end
-
-	-- How many of the 4 sides around a spot drop into the void
-	local function edgeExposure(pos)
-		local count = 0
-		for _, dir in {Vector3.xAxis, -Vector3.xAxis, Vector3.zAxis, -Vector3.zAxis} do
-			if not groundBelow(pos + dir * 4, 20) then
-				count += 1
-			end
-		end
-		return count
-	end
-
-	local function newStats()
-		return {
-			behind = {},
-			reacted = 0,
-			missed = 0,
-			bridgeTime = 0,
-			bridgeDist = 0,
-			edgeTime = 0,
-			groundTime = 0,
-			falling = false,
-			fallAt = 0,
-			falls = 0,
-			saves = 0,
-			fightTime = 0,
-			fightAir = 0,
-			turnSum = 0,
-			turnCount = 0,
-			lastDir = nil,
-			lowTime = 0,
-			lowFlee = 0,
-			shots = 0,
-			pearls = 0
-		}
-	end
-
-	-- Enemies of this player (us included) within range
-	local function enemiesNear(plr, pos, range)
-		local list = {}
-		for _, other in playersService:GetPlayers() do
-			local root = other ~= plr and other.Character and other.Character.PrimaryPart
-			if root and other:GetAttribute('Team') ~= plr:GetAttribute('Team') then
-				local dist = (root.Position - pos).Magnitude
-				if dist < range then
-					table.insert(list, {player = other, pos = root.Position, dist = dist})
-				end
-			end
-		end
-		return list
-	end
-
-	-- Watch one player for 0.2s worth of gameplay
-	local function sample(ent, dt)
-		local plr = ent.Player
-		local s = stats[plr]
-		if not s then
-			s = newStats()
-			stats[plr] = s
-		end
-
-		local root = ent.RootPart
-		local pos = root.Position
-		local vel = root.AssemblyLinearVelocity
-		local flatVel = Vector3.new(vel.X, 0, vel.Z)
-		local speed = flatVel.Magnitude
-		local look = root.CFrame.LookVector
-		look = Vector3.new(look.X, 0, look.Z)
-		look = look.Magnitude > 0 and look.Unit or Vector3.zAxis
-		local grounded = math.abs(vel.Y) < 3 and groundBelow(pos, 5)
-		local exposure = edgeExposure(pos)
-		local enemies = enemiesNear(plr, pos, 15)
-
-		-- Sneak attacks: does someone get behind them, and do they turn around within 1.5s?
-		local stillBehind = {}
-		for _, e in enemies do
-			local rel = Vector3.new(e.pos.X - pos.X, 0, e.pos.Z - pos.Z)
-			if rel.Magnitude > 0.1 then
-				local dot = look:Dot(rel.Unit)
-				local episode = s.behind[e.player]
-				if dot < -0.4 then
-					stillBehind[e.player] = true
-					if not episode then
-						s.behind[e.player] = {start = tick(), counted = false}
-					elseif not episode.counted and tick() - episode.start > 1.5 then
-						episode.counted = true
-						s.missed += 1
-					end
-				elseif dot > 0.3 and episode then
-					stillBehind[e.player] = nil
-					if not episode.counted then
-						s.reacted += 1
-					end
-					s.behind[e.player] = nil
-				end
-			end
-		end
-		for other in s.behind do
-			if not stillBehind[other] then
-				s.behind[other] = nil
-			end
-		end
-
-		-- Bridging and standing on edges
-		if grounded then
-			s.groundTime += dt
-			if exposure >= 2 then
-				if speed > 1.5 then
-					s.bridgeTime += dt
-					s.bridgeDist += speed * dt
-				else
-					s.edgeTime += dt
-				end
-			end
-		end
-
-		-- Falls into the void and whether they save themselves
-		if not s.falling and vel.Y < -35 and not groundBelow(pos, 80) then
-			s.falling = true
-			s.fallAt = tick()
-		elseif s.falling then
-			if grounded then
-				s.falling = false
-				s.falls += 1
-				s.saves += 1
-			elseif tick() - s.fallAt > 6 then
-				s.falling = false
-				s.falls += 1
-			end
-		end
-
-		-- Close fights: do they strafe, do they jump a lot, do they run when low?
-		local nearest
-		for _, e in enemies do
-			if not nearest or e.dist < nearest.dist then
-				nearest = e
-			end
-		end
-		if nearest and nearest.dist < 8 then
-			s.fightTime += dt
-			if not grounded then
-				s.fightAir += dt
-			end
-			if speed > 3 then
-				local dir = flatVel.Unit
-				if s.lastDir then
-					s.turnSum += math.deg(math.acos(math.clamp(dir:Dot(s.lastDir), -1, 1)))
-					s.turnCount += 1
-				end
-				s.lastDir = dir
-			end
-		else
-			s.lastDir = nil
-		end
-
-		local maxHealth = ent.MaxHealth or 100
-		if nearest and ent.Health / maxHealth < 0.35 then
-			s.lowTime += dt
-			local away = Vector3.new(pos.X - nearest.pos.X, 0, pos.Z - nearest.pos.Z)
-			if away.Magnitude > 0.1 and flatVel:Dot(away.Unit) > 4 then
-				s.lowFlee += dt
-			end
-		end
-	end
-
-	local function gearWeaknesses(plr, list)
-		local inv = store.inventories[plr]
-		if not inv then
-			return
-		end
-		local armor = 0
-		for _, item in (inv.armor or {}) do
-			local meta = type(item) == 'table' and bedwars.ItemMeta[item.itemType]
-			if meta and meta.armor then
-				armor += meta.armor.damageReductionMultiplier or 0
-			end
-		end
-		local sword, blocks, pearl, bow = 0, 0, false, false
-		for _, item in (inv.items or {}) do
-			local meta = bedwars.ItemMeta[item.itemType]
-			if meta then
-				if meta.sword and (meta.sword.damage or 0) > sword then
-					sword = meta.sword.damage
-				end
-				if meta.block then
-					blocks += item.amount or 0
-				end
-				if meta.projectileSource and meta.projectileSource.ammoItemTypes and table.find(meta.projectileSource.ammoItemTypes, 'arrow') then
-					bow = true
-				end
-			end
-			if item.itemType == 'telepearl' then
-				pearl = true
-			end
-		end
-		if armor < 0.05 then
-			table.insert(list, {key = 'armor', text = 'no armor'})
-		end
-		if sword <= 20 then
-			table.insert(list, {key = 'sword', text = 'weak sword'})
-		end
-		if blocks == 0 then
-			table.insert(list, {key = 'blocks', text = 'no blocks, can\'t bridge to you or clutch'})
-		end
-		if not pearl then
-			table.insert(list, {key = 'pearl', text = 'no pearl, can\'t escape'})
-		end
-		if not bow then
-			table.insert(list, {key = 'bow', text = 'no bow, fight them from range'})
-		end
-	end
-
-	-- Turn what we saw into weaknesses plus how to use them
-	local function findWeaknesses(plr)
-		local s = stats[plr]
-		local list = {}
-		if not s then
-			return list
-		end
-
-		local episodes = s.missed + s.reacted
-		if s.missed >= 3 and s.missed > s.reacted * 1.5 then
-			table.insert(list, {key = 'behind', text = 'doesn\'t watch behind them (missed '..s.missed..'/'..episodes..'), pearl behind them and sneak attack'})
-		end
-
-		if s.bridgeTime >= 4 then
-			local bridgeSpeed = s.bridgeDist / s.bridgeTime
-			if bridgeSpeed < 7 then
-				table.insert(list, {key = 'bridge', text = string.format('bridges slow (%.1f studs/s), shoot them off their bridge', bridgeSpeed)})
-			end
-		end
-
-		if s.falls >= 1 and s.saves == 0 then
-			table.insert(list, {key = 'clutch', text = 'can\'t clutch (fell '..s.falls..', saved 0), knock them off edges'})
-		elseif s.falls >= 2 and s.saves / s.falls < 0.5 then
-			table.insert(list, {key = 'clutch', text = 'bad at clutching (saved '..s.saves..'/'..s.falls..'), knock them off edges'})
-		end
-
-		if s.turnCount >= 15 and s.turnSum / s.turnCount < 12 then
-			table.insert(list, {key = 'strafe', text = 'doesn\'t strafe, walks straight at you, easy combos'})
-		end
-
-		if s.fightTime >= 3 and s.fightAir / s.fightTime > 0.5 then
-			table.insert(list, {key = 'jump', text = 'jumps a lot in fights, predictable, bow them mid-air'})
-		end
-
-		if s.lowTime >= 3 and s.lowFlee / s.lowTime < 0.2 then
-			table.insert(list, {key = 'low', text = 'doesn\'t run when low, keep pushing'})
-		end
-
-		if s.groundTime >= 15 and s.edgeTime / s.groundTime > 0.35 then
-			table.insert(list, {key = 'edge', text = 'stands near edges a lot, knock them off'})
-		end
-
-		if s.shots >= 6 then
-			table.insert(list, {key = 'archer', text = 'spams bow ('..s.shots..' shots), zig-zag and close in fast'})
-		end
-
-		if s.pearls >= 1 then
-			table.insert(list, {key = 'pearler', text = 'uses pearls ('..s.pearls..'), expect pearl escapes'})
-		end
-
-		gearWeaknesses(plr, list)
-		return list
-	end
-
-	local function makePanel()
-		panelGui = Instance.new('ScreenGui')
-		panelGui.Name = 'WeaknessFinder'
-		panelGui.ResetOnSpawn = false
-		panelLabel = Instance.new('TextLabel')
-		panelLabel.AutomaticSize = Enum.AutomaticSize.Y
-		panelLabel.Size = UDim2.fromOffset(380, 0)
-		panelLabel.Position = UDim2.new(1, -390, 0.3, 0)
-		panelLabel.BackgroundTransparency = 0.45
-		panelLabel.BackgroundColor3 = Color3.new(0, 0, 0)
-		panelLabel.TextColor3 = Color3.new(1, 1, 1)
-		panelLabel.TextXAlignment = Enum.TextXAlignment.Left
-		panelLabel.TextYAlignment = Enum.TextYAlignment.Top
-		panelLabel.TextWrapped = true
-		panelLabel.RichText = true
-		panelLabel.Font = Enum.Font.GothamMedium
-		panelLabel.TextSize = 12
-		panelLabel.Text = ''
-		panelLabel.Parent = panelGui
-		local ok = pcall(function()
-			panelGui.Parent = gethui and gethui() or coreGui
-		end)
-		if not ok then
-			panelGui.Parent = lplr:WaitForChild('PlayerGui')
-		end
-	end
-
-	local function report()
-		local lines = {'<b>Weakness Finder</b>'}
-		for _, ent in entitylib.List do
-			local plr = ent.Player
-			if plr and ent.Targetable then
-				local list = findWeaknesses(plr)
-				reported[plr] = reported[plr] or {}
-				local texts = {}
-				for _, weakness in list do
-					table.insert(texts, weakness.text)
-					if not reported[plr][weakness.key] then
-						reported[plr][weakness.key] = true
-						if Notify.Enabled then
-							notif('Weakness Finder', plr.Name..': '..weakness.text, 8)
-						end
-					end
-				end
-				if #texts > 0 then
-					table.insert(lines, '<b>'..plr.Name..'</b> (@'..plr.DisplayName..')')
-					for _, text in texts do
-						table.insert(lines, '  • '..text)
-					end
-				end
-			end
-		end
-		if panelLabel then
-			panelLabel.Text = table.concat(lines, '\n')
-			panelGui.Enabled = ShowPanel.Enabled and WeaknessFinder.Enabled
-		end
-	end
-
-	WeaknessFinder = vape.Categories.Utility:CreateModule({
-		Name = 'WeaknessFinder',
-		Function = function(callback)
-			if callback then
-				table.clear(stats)
-				table.clear(reported)
-				if not panelGui then
-					makePanel()
-				end
-
-				-- Count each player's arrows and pearls
-				WeaknessFinder:Clean(workspace.DescendantAdded:Connect(function(obj)
-					if obj:IsA('Model') or obj:IsA('BasePart') then
-						task.defer(function()
-							local shooter = obj.Parent and obj:GetAttribute('ProjectileShooter')
-							local plr = shooter and playersService:GetPlayerByUserId(shooter)
-							if plr and plr ~= lplr then
-								stats[plr] = stats[plr] or newStats()
-								if obj.Name:find('telepearl') then
-									stats[plr].pearls += 1
-								elseif obj.Name:find('arrow') then
-									stats[plr].shots += 1
-								end
-							end
-						end)
-					end
-				end))
-
-				-- New match: start fresh
-				WeaknessFinder:Clean(vapeEvents.MatchEndEvent.Event:Connect(function()
-					task.delay(5, function()
-						table.clear(stats)
-						table.clear(reported)
-					end)
-				end))
-
-				WeaknessFinder:Clean(playersService.PlayerRemoving:Connect(function(plr)
-					stats[plr] = nil
-					reported[plr] = nil
-				end))
-
-				local last = tick()
-				repeat
-					local dt = tick() - last
-					last = tick()
-					refreshFilter()
-					for _, ent in entitylib.List do
-						if ent.Player and ent.Targetable and ent.RootPart and ent.Health and ent.Health > 0 then
-							pcall(sample, ent, dt)
-						end
-					end
-					if tick() >= nextReport then
-						nextReport = tick() + 2
-						pcall(report)
-					end
-					task.wait(0.2)
-				until not WeaknessFinder.Enabled
-			end
-			if panelGui then
-				panelGui.Enabled = false
-			end
-		end,
-		Tooltip = 'Watches every enemy all match and tells you their weak spots by username (sneak attacks, bridging, clutching, strafing, gear).'
-	})
-	Notify = WeaknessFinder:CreateToggle({
-		Name = 'Notify',
-		Default = true,
-		Tooltip = 'Sends a notification when a new weakness is found.'
-	})
-	ShowPanel = WeaknessFinder:CreateToggle({
-		Name = 'Show panel',
-		Default = true,
-		Tooltip = 'Shows every player\'s weaknesses on the right side of the screen.'
 	})
 end)
