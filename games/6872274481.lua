@@ -25533,28 +25533,25 @@ run(function()
 					Killaura:Clean(watcher)
 				end
 
-				-- Fire one shot at the target from the bow offset, the same way the game does
+				-- Fire one shot at the target, built the same way as catsix's fast hits
 				local function fireShot(shot, ent)
 					local root = entitylib.character.RootPart
-					local targetRoot = (ent.Character and ent.Character.PrimaryPart) or ent.RootPart
-					-- Launch from where the game itself launches this weapon (same as Coo's AutoShoot)
-					local origin = root.Position + Vector3.new(0, 1.5, 0)
-					pcall(function()
-						local native = bedwars.ProjectileController:getLaunchPosition(shot.tool)
-						if typeof(native) == 'Vector3' then
-							origin = native
-						end
-					end)
-					local spawnOffset = shot.src.fromPositionOffset
-					local launch = origin + (typeof(spawnOffset) == 'Vector3' and spawnOffset or Vector3.zero)
+					local targetRoot = ent.RootPart
+					local sendPosition = root.Position
+					local rootPosition = targetRoot.Position
+					local bowConst = type(bedwars.BowConstantsTable) == 'table' and bedwars.BowConstantsTable or {RelX = 0.8, RelY = -0.6, RelZ = 0}
+					-- Launch from the bow offset in front of us, facing the target
+					local shootPosition = (CFrame.new(sendPosition, rootPosition) * CFrame.new(Vector3.new(-(bowConst.RelX or 0), -(bowConst.RelY or 0), -(bowConst.RelZ or 0)))).Position
 					local speed = shot.meta.launchVelocity
 					local gravity = shot.meta.gravitationalAcceleration or 196.2
-					local vel = targetRoot.AssemblyLinearVelocity
-					-- What we see of them is a little behind where the server has them
-					local lead = Vector3.new(vel.X, 0, vel.Z) * (pingAhead + 0.05)
-					if lead.Magnitude > 8 then
-						lead = lead.Unit * 8
+					local targetVel = targetRoot.AssemblyLinearVelocity
+					local inAir = (ent.Humanoid and ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(targetVel.Y) > 0.01
+					local aimPosition, _, travelTime = prediction.SolveTrajectory(shootPosition, speed, gravity, rootPosition, targetVel, workspace.Gravity, ent.HipHeight, ent.Jumping and 42.6 or nil, nil, inAir, targetRoot.Position, targetRoot, nil, true)
+					if not aimPosition or not travelTime then
+						fastReport('Could not aim '..shot.item.itemType..' at the target')
+						return false
 					end
+					-- Only shoot if nothing is in the way of the arc
 					local ignore = {gameCamera, lplr.Character}
 					for _, other in entitylib.List do
 						if other.Character then
@@ -25562,45 +25559,40 @@ run(function()
 						end
 					end
 					hitRay.FilterDescendantsInstances = ignore
-					local aim, _, flightTime = prediction.SolveTrajectory(launch, speed, gravity, targetRoot.Position + lead, vel, workspace.Gravity, ent.HipHeight or 2, ent.Jumping and 42.6 or nil, hitRay)
-					if not aim then
-						fastReport('Could not aim '..shot.item.itemType..' at the target')
+					if prediction.IsTrajectoryClear and not prediction.IsTrajectoryClear(shootPosition, aimPosition - shootPosition, gravity, travelTime, hitRay) then
+						fastReport('Wall in the way of the '..shot.item.itemType..' shot')
 						return false
 					end
-					local velocity = (aim - launch).Unit * speed
-					local id = httpService:GenerateGUID(true)
-					-- Draw the shot on our screen (the server doesn't send our own shot back to us)
-					pcall(function()
-						bedwars.ProjectileController:createLocalProjectile(shot.meta, shot.proj, shot.proj, launch, id, velocity, {drawDurationSeconds = 1})
-					end)
-					watchShot(id, launch, velocity, gravity, ent, shot.meta.lifetimeSec)
-					local fireRemote = getRemote(remotes.FireProjectile)
+					local direction = CFrame.lookAt(shootPosition, aimPosition).LookVector
+					local shotId = makeId(8)
+					watchShot(shotId, shootPosition, direction * speed, gravity, ent, shot.meta.lifetimeSec)
+					local fireRemote = getRemote('ProjectileFire') or getRemote(remotes.FireProjectile)
 					if not fireRemote then
 						fastReport('Projectile remote not found')
 						return false
 					end
+					-- Draw it on our screen too (separate id so it can't double-report)
+					pcall(function()
+						bedwars.ProjectileController:createLocalProjectile(shot.meta, shot.proj, shot.proj, shootPosition, httpService:GenerateGUID(true), direction * speed, {drawDurationSeconds = 1})
+					end)
 					task.spawn(function()
-						pcall(function()
-							local draw = math.max(1, shot.src.maxStrengthChargeSec or 0)
-							local result = fireRemote.instance:InvokeServer(shot.tool, shot.proj, shot.proj, launch, origin, velocity, id, {
-								drawDurationSeconds = draw,
-								drawDurationSec = draw,
-								shotId = httpService:GenerateGUID(false)
-							}, workspace:GetServerTimeNow() - 0.045)
-									-- Tell us what the server said
-									local accepted = result
-									if type(result) == 'table' then
-										accepted = result.accepted
-									end
-									if accepted then
-										fastReport('Shot accepted: '..shot.item.itemType)
-									else
-										local inHand = store.hand and store.hand.tool == shot.tool
-										fastReport('Server rejected '..shot.item.itemType..' (holding it: '..tostring(inHand)..'). Try a bigger swap delay.')
-									end
-								end)
-							end)
-							return true
+						local ok, result = pcall(function()
+							return fireRemote:CallServer(shot.tool, shot.ammo, shot.proj, shootPosition, sendPosition, direction * speed, shotId, {
+								shotId = makeId(8),
+								drawDurationSec = math.max(1, shot.src.maxStrengthChargeSec or 0)
+							}, workspace:GetServerTimeNow() - (pingAhead * 2) / 10)
+						end)
+						local accepted = ok and (type(result) == 'table' and result.accepted or result == true)
+						if accepted then
+							fastReport('Shot accepted: '..shot.item.itemType)
+						elseif not ok then
+							fastReport('Shot errored: '..tostring(result))
+						else
+							local inHand = store.hand and store.hand.tool == shot.tool
+							fastReport('Server rejected '..shot.item.itemType..' (holding it: '..tostring(inHand)..')')
+						end
+					end)
+					return true
 				end
 				local lastTool
 				local lastErrorWarn = 0
@@ -25689,10 +25681,13 @@ run(function()
 										-- Plan from our last hit. The target's last-damage stamp only counts when it is
 										-- close to ours, so someone else hitting the same target doesn't slow us down.
 										local lastHit = v.Character and tonumber(v.Character:GetAttribute('LastDamageTakenTime')) or 0
-										local base = predLast
-										if lastHit > 0 and (predLast == 0 or math.abs(lastHit - predLast) <= tickLen * 3) then
-											base = math.max(lastHit, predLast)
+										-- If our last hit never got stamped (a ghost), stop trusting our guess and go from the real stamp
+										if predLast > 0 and serverNow > predLast + 0.25 and lastHit < predLast - tickLen * 3 then
+											predLast = lastHit
 										end
+										-- Plan from whichever is later: the real stamp or our guess. Using the real stamp whenever
+										-- it is newer stops our guess from drifting early over time (the slow ghosting).
+										local base = math.max(lastHit, predLast)
 										local swordSpeed = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
 										local hitGap = (HitGap.Value / 1000) * (swordSpeed / 0.3)
 										-- Frame we want the hit stamped on (285 ms = 17 frames). Aim to arrive half a frame
@@ -25762,15 +25757,13 @@ run(function()
 															local swordTool = sword.tool
 															task.spawn(function()
 																pcall(function()
-																	switchItem(shot.tool, 0)
-																	if swapTime > 0 then
-																		task.wait(swapTime)
-																	end
+																	-- Same as catsix: hold the projectile, fire, then go back to the sword
+																	switchItem(shot.tool, swapTime)
 																	if entitylib.isAlive and v.RootPart and v.RootPart.Parent then
 																		fireShot(shot, v)
 																	end
 																end)
-																switchItem(swordTool, 0)
+																switchItem(swordTool, 0.05)
 																swapping = false
 															end)
 														end
@@ -25942,7 +25935,7 @@ run(function()
 		Name = 'Fast hits swap delay',
 		Min = 0,
 		Max = 150,
-		Default = 50,
+		Default = 100,
 		Suffix = 'ms',
 		Tooltip = 'How long to hold the projectile before firing.\nRaise it if shots don\'t go through.'
 	})
