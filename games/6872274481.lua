@@ -1063,7 +1063,8 @@ run(function()
 		MinerDig = 'DestroyPetrifiedPlayer',
 		PickupMetal = 'CollectCollectableEntity',
 		SummonerClawAttack = 'SummonerClawAttackRequest',
-		WarlockTarget = 'WarlockLinkTarget'
+		WarlockTarget = 'WarlockLinkTarget',
+		EquipItem = 'SetInvItem'
 	}
 
 	for i, v in remoteNames do
@@ -1079,6 +1080,9 @@ run(function()
 		end
 		remotes[i] = remote
 	end
+	-- Holding items goes through SetInvItem in the current game; reading it from the game's code
+	-- gives the wrong name, so item swaps (KillauraV2 sword swap, Fast hits) never reached the server
+	remotes.EquipItem = 'SetInvItem'
 
 	OldBreak = bedwars.BlockController.isBlockBreakable
 
