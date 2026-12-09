@@ -25480,24 +25480,31 @@ run(function()
 					transitEst = sorted[math.max(math.ceil(#sorted * 0.25), 1)]
 				end
 
-				-- Every projectile item we can throw between sword hits (crossbow, fireball, snowball, gloop...)
+				-- Every projectile item we can throw between sword hits (crossbow, bow, fireball, snowball, gloop...)
+				local shotIndex = 0
 				local function getFastShots()
 					local list = {}
 					for _, item in store.inventory.inventory.items do
 						local itemMeta = bedwars.ItemMeta[item.itemType]
 						local src = itemMeta and itemMeta.projectileSource
-						local name = item.itemType
-						-- Skip pearls (they teleport you) and normal bows (they need a long draw)
-						local skip = name:find('pearl') or (name:find('bow') and not name:find('crossbow'))
-						if src and item.tool and not skip then
-							for _, ammo in (src.ammoItemTypes or {}) do
-								if getItem(ammo) then
-									local projType = type(src.projectileType) == 'function' and src.projectileType(ammo) or src.projectileType
-									local projMeta = projType and bedwars.ProjectileMeta[projType]
-									if projMeta then
-										table.insert(list, {item = item, tool = item.tool, proj = projType, meta = projMeta, src = src})
+						-- Skip pearls, they would teleport you
+						if src and item.tool and not item.itemType:find('pearl') then
+							-- Ammo is the first matching item we carry, or the item itself if it needs no ammo
+							local ammo = item.itemType
+							if src.ammoItemTypes and #src.ammoItemTypes > 0 then
+								ammo = nil
+								for _, other in store.inventory.inventory.items do
+									if table.find(src.ammoItemTypes, other.itemType) then
+										ammo = other.itemType
+										break
 									end
-									break
+								end
+							end
+							if ammo then
+								local projType = type(src.projectileType) == 'function' and src.projectileType(ammo) or src.projectileType
+								local projMeta = projType and bedwars.ProjectileMeta[projType]
+								if projMeta and type(projMeta.launchVelocity) == 'number' then
+									table.insert(list, {item = item, tool = item.tool, ammo = ammo, proj = projType, meta = projMeta, src = src})
 								end
 							end
 						end
@@ -25505,47 +25512,105 @@ run(function()
 					return list
 				end
 
-				-- Aim at where the server has the target when the shot gets there, then fire
+				-- Short id like the game makes for its own shots
+				local idChars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+				local function makeId(len)
+					local out = table.create(len)
+					for i = 1, len do
+						local n = math.random(1, #idChars)
+						out[i] = idChars:sub(n, n)
+					end
+					return table.concat(out)
+				end
+
+				-- Follow the shot ourselves and tell the server it hit the moment it reaches the target
+				local hitRay = RaycastParams.new()
+				hitRay.FilterType = Enum.RaycastFilterType.Exclude
+				local function watchShot(id, origin, velocity, gravity, ent, lifetime)
+					local character = ent.Character
+					if not character or velocity.Magnitude <= 0 then
+						return
+					end
+					local overlap = OverlapParams.new()
+					overlap.FilterType = Enum.RaycastFilterType.Include
+					overlap.FilterDescendantsInstances = {character}
+					local steps = math.clamp(math.ceil(velocity.Magnitude / 170), 1, 16)
+					local started = os.clock()
+					local last = origin
+					local watcher
+					watcher = runService.Heartbeat:Connect(function()
+						local elapsed = os.clock() - started
+						if elapsed > (lifetime or 2) or not character.Parent then
+							watcher:Disconnect()
+							return
+						end
+						local position = origin + velocity * elapsed - Vector3.new(0, 0.5 * gravity * elapsed * elapsed, 0)
+						for step = 1, steps do
+							if #workspace:GetPartBoundsInBox(CFrame.new(last:Lerp(position, step / steps)), Vector3.new(3, 1, 3), overlap) > 0 then
+								watcher:Disconnect()
+								pcall(function()
+									bedwars.Client:Get('ProjectileHit'):SendToServer(id, character)
+								end)
+								return
+							end
+						end
+						if workspace:Raycast(last, position - last, hitRay) then
+							watcher:Disconnect()
+							return
+						end
+						last = position
+					end)
+					Killaura:Clean(watcher)
+				end
+
+				-- Fire one shot at the target from the bow offset, the same way the game does
 				local function fireShot(shot, ent)
 					local root = entitylib.character.RootPart
 					local targetRoot = (ent.Character and ent.Character.PrimaryPart) or ent.RootPart
-					local launchPos = root.Position + Vector3.new(0, 1.5, 0)
-					pcall(function()
-						local native = bedwars.ProjectileController:getLaunchPosition(shot.tool)
-						if typeof(native) == 'Vector3' then
-							launchPos = native
-						end
-					end)
-					local offset = shot.src.fromPositionOffset
-					local origin = launchPos + (typeof(offset) == 'Vector3' and offset or Vector3.zero)
-					local speed = shot.meta.launchVelocity or 100
+					local origin = root.Position
+					local bowConst = bedwars.BowConstantsTable or {RelX = 0.8, RelY = -0.6, RelZ = 0}
+					local launch = (CFrame.new(origin, targetRoot.Position) * CFrame.new(-(bowConst.RelX or 0), -(bowConst.RelY or 0), -(bowConst.RelZ or 0))).Position
+					local speed = shot.meta.launchVelocity
 					local gravity = shot.meta.gravitationalAcceleration or 196.2
 					local vel = targetRoot.AssemblyLinearVelocity
 					local lead = Vector3.new(vel.X, 0, vel.Z) * (transit() + 0.05)
 					if lead.Magnitude > 8 then
 						lead = lead.Unit * 8
 					end
-					local map = workspace:FindFirstChild('Map')
-					fastRay.FilterDescendantsInstances = map and {map} or {}
-					local aim = prediction.SolveTrajectory(origin, speed, gravity, targetRoot.Position + lead, vel, workspace.Gravity, ent.HipHeight or 2, ent.Jumping and 42.6 or nil, fastRay)
+					local ignore = {gameCamera, entitylib.character.Character or lplr.Character}
+					for _, other in entitylib.List do
+						if other.Character then
+							table.insert(ignore, other.Character)
+						end
+					end
+					hitRay.FilterDescendantsInstances = ignore
+					local aim, _, flightTime = prediction.SolveTrajectory(launch, speed, gravity, targetRoot.Position + lead, vel, workspace.Gravity, ent.HipHeight or 2, ent.Jumping and 42.6 or nil, hitRay)
 					if not aim then
 						return false
 					end
-					local velocity = CFrame.lookAt(origin, aim).LookVector * speed
-					local remote
-					pcall(function()
-						remote = bedwars.Client:Get(remotes.FireProjectile).instance
-					end)
-					if not remote then
+					local velocity = (aim - launch).Unit * speed
+					-- Don't waste the shot if a wall is in the way
+					if flightTime and prediction.IsTrajectoryClear and not prediction.IsTrajectoryClear(launch, velocity, gravity, flightTime, hitRay) then
 						return false
 					end
-					local id = httpService:GenerateGUID(true)
-					pcall(function()
-						bedwars.ProjectileController:createLocalProjectile(shot.meta, shot.proj, shot.proj, origin, id, velocity, {drawDurationSeconds = 1})
-					end)
+					if flightTime and flightTime > (shot.meta.lifetimeSec or 3) then
+						return false
+					end
+					local id = makeId(8)
+					watchShot(id, launch, velocity, gravity, ent, shot.meta.lifetimeSec)
 					task.spawn(function()
 						pcall(function()
-							remote:InvokeServer(shot.tool, shot.proj, shot.proj, origin, launchPos, velocity, id, {drawDurationSeconds = 1, shotId = httpService:GenerateGUID(false)}, workspace:GetServerTimeNow() - 0.045)
+							local stamp = workspace:GetServerTimeNow() - (pingAhead * 2) / 10
+							local payload = {
+								shotId = makeId(8),
+								drawDurationSec = math.max(1, shot.src.maxStrengthChargeSec or 0)
+							}
+							local remote = bedwars.Client:Get(remotes.FireProjectile)
+							if remote.CallServer then
+								remote:CallServer(shot.tool, shot.ammo, shot.proj, launch, origin, velocity, id, payload, stamp)
+							else
+								remote.instance:InvokeServer(shot.tool, shot.ammo, shot.proj, launch, origin, velocity, id, payload, stamp)
+							end
 						end)
 					end)
 					return true
@@ -25720,7 +25785,11 @@ run(function()
 											-- Only when the swap fits before the next sword hit, so no sword hit is lost
 											if timeLeft > swapTime + 0.06 then
 												local clock = os.clock()
-												for _, shot in getFastShots() do
+												local shots = getFastShots()
+												if #shots > 0 then
+													shotIndex = shotIndex % #shots + 1
+												end
+												for _, shot in {shots[shotIndex]} do
 													if clock >= (projReady[shot.item.itemType] or 0) then
 														-- Only shoot when nothing is in the way
 														local map = workspace:FindFirstChild('Map')
@@ -25728,7 +25797,7 @@ run(function()
 														local eye = selfpos + Vector3.new(0, 1.5, 0)
 														if workspace:Raycast(eye, actualRoot.Position - eye, fastRay) == nil then
 															-- Each item's own reload time (crossbow, fireball, snowball...)
-															projReady[shot.item.itemType] = clock + (tonumber(shot.src.fireDelaySec) or 0.5) + 0.05
+															projReady[shot.item.itemType] = clock + (tonumber(shot.src.fireDelaySec) or 0.1)
 															swapping = true
 															local swordTool = sword.tool
 															task.spawn(function()
@@ -25914,8 +25983,8 @@ run(function()
 	FastSwapDelay = Killaura:CreateSlider({
 		Name = 'Fast hits swap delay',
 		Min = 0,
-		Max = 120,
-		Default = 30,
+		Max = 150,
+		Default = 100,
 		Suffix = 'ms',
 		Tooltip = 'How long to hold the projectile before firing.\nRaise it if shots don\'t go through.'
 	})
