@@ -9941,22 +9941,52 @@ run(function()
 			if callback then
 				repeat task.wait() until store.shopLoaded or not ShopTierBypass.Enabled
 				if ShopTierBypass.Enabled and bedwars.Shop then
+					-- Hook the single-buy lookup first, so the list hook below can use the real one
+					if not origGetItem and type(bedwars.Shop.getShopItem) == 'function' then
+						origGetItem = bedwars.Shop.getShopItem
+						bedwars.Shop.getShopItem = function(...)
+							return strip(origGetItem(...))
+						end
+					end
 					if not origGetShop and type(bedwars.Shop.getShop) == 'function' then
 						origGetShop = bedwars.Shop.getShop
 						bedwars.Shop.getShop = function(...)
 							local list = origGetShop(...)
 							if type(list) == 'table' then
+								-- What is already in the shop list
+								local seen = {}
+								for _, item in list do
+									if type(item) == 'table' and item.itemType then
+										seen[item.itemType] = true
+									end
+								end
+								-- For every item that upgrades (pickaxe, armor, etc.), pull in each
+								-- higher tier as its own item, so you can buy diamond without owning iron
+								local extra = {}
+								for _, item in list do
+									if type(item) == 'table' then
+										local nextType = item.nextTier
+										while nextType and not seen[nextType] do
+											seen[nextType] = true
+											local ok, tierItem = pcall(origGetItem, nextType, lplr)
+											if not ok or type(tierItem) ~= 'table' then
+												break
+											end
+											local following = tierItem.nextTier
+											strip(tierItem)
+											table.insert(extra, tierItem)
+											nextType = following
+										end
+									end
+								end
 								for _, item in list do
 									strip(item)
 								end
+								for _, item in extra do
+									table.insert(list, item)
+								end
 							end
 							return list
-						end
-					end
-					if not origGetItem and type(bedwars.Shop.getShopItem) == 'function' then
-						origGetItem = bedwars.Shop.getShopItem
-						bedwars.Shop.getShopItem = function(...)
-							return strip(origGetItem(...))
 						end
 					end
 				end
