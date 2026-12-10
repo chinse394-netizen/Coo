@@ -28270,3 +28270,30 @@ run(function()
 		Tooltip = 'Teleports you back where you were after each hit.'
 	})
 end)
+
+run(function()
+	-- Silent: hides every pop-up notification while on, including the enabled/disabled ones
+	-- that show when you press a cheat's keybind. Turn it on before clipping so toggling
+	-- cheats mid-clip never shows anything on screen.
+	local Silent
+	local original
+
+	Silent = vape.Categories.Utility:CreateModule({
+		Name = 'Silent',
+		Function = function(callback)
+			if callback then
+				if not original then
+					original = vape.CreateNotification
+					vape.CreateNotification = function()
+					end
+				end
+			else
+				if original then
+					vape.CreateNotification = original
+					original = nil
+				end
+			end
+		end,
+		Tooltip = 'Hides all pop-up notifications, including the ones shown when you toggle a cheat.'
+	})
+end)
