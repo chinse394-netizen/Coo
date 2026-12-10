@@ -28297,3 +28297,44 @@ run(function()
 		Tooltip = 'Hides all pop-up notifications, including the ones shown when you toggle a cheat.'
 	})
 end)
+
+run(function()
+	-- CleanVisuals: one toggle that turns off every visual cheat (nametags, ESP, chams, tracers,
+	-- and so on) while on, and turns the same ones back on when off. Notifications are muted the
+	-- whole time, so flipping it and toggling cheats mid-clip shows nothing on screen.
+	local CleanVisuals
+	local hidden = {}
+	local origNotif
+
+	CleanVisuals = vape.Categories.Utility:CreateModule({
+		Name = 'CleanVisuals',
+		Function = function(callback)
+			if callback then
+				if not origNotif then
+					origNotif = vape.CreateNotification
+					vape.CreateNotification = function()
+					end
+				end
+				table.clear(hidden)
+				for _, module in vape.Modules do
+					if module ~= CleanVisuals and module.Enabled and module.Category == 'Render' then
+						table.insert(hidden, module)
+						module:Toggle()
+					end
+				end
+			else
+				for _, module in hidden do
+					if module and not module.Enabled then
+						module:Toggle()
+					end
+				end
+				table.clear(hidden)
+				if origNotif then
+					vape.CreateNotification = origNotif
+					origNotif = nil
+				end
+			end
+		end,
+		Tooltip = 'Turns off every visual cheat while on and back on when off, with no notifications.'
+	})
+end)
