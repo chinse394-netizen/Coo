@@ -28040,6 +28040,9 @@ run(function()
 	local HitDelay
 	local Distance
 	local Swap
+	local Teleport
+	local TpTime
+	local GoBack
 	local AttackRemote = {FireServer = function() end}
 	task.spawn(function()
 		AttackRemote = bedwars.Client:Get(remotes.AttackEntity).instance
@@ -28099,6 +28102,27 @@ run(function()
 						end
 						local meta = bedwars.ItemMeta[sword.tool.Name]
 						local speed = meta and meta.sword and tonumber(meta.sword.attackSpeed) or 0.3
+						-- The server checks the claimed spot against where it really sees your character,
+						-- so for far targets really move there, wait for the server to see it, hit, then come back
+						local backTo
+						if Teleport.Enabled and bestDist > 14 then
+							backTo = root.CFrame
+							root.CFrame = CFrame.lookAt(claimSelf, Vector3.new(targetPos.X, claimSelf.Y, targetPos.Z))
+							root.AssemblyLinearVelocity = Vector3.zero
+							task.wait(TpTime.Value / 1000)
+							if not (entitylib.isAlive and best.RootPart and best.RootPart.Parent) then
+								if GoBack.Enabled then
+									root.CFrame = backTo
+								end
+								nextHit = os.clock() + 0.1
+								task.wait()
+								continue
+							end
+							-- Use the spot we really stand on now, and where the target is now
+							targetPos = best.RootPart.Position
+							claimSelf = root.Position
+							dir = (targetPos - claimSelf).Unit
+						end
 						local ok = pcall(function()
 							bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
 							table.insert(sentTimes, os.clock())
@@ -28116,6 +28140,14 @@ run(function()
 								}
 							})
 						end)
+						if backTo and GoBack.Enabled then
+							-- Stay a moment so the hit is checked while we are still there, then go back
+							task.wait(0.05)
+							if entitylib.isAlive then
+								entitylib.character.RootPart.CFrame = backTo
+								entitylib.character.RootPart.AssemblyLinearVelocity = Vector3.zero
+							end
+						end
 						-- One hit per sword cooldown (plus the delay you set), so the server takes every one
 						nextHit = os.clock() + math.max(speed, HitDelay.Value / 1000)
 						if not ok then
@@ -28164,5 +28196,23 @@ run(function()
 		Name = 'Hold sword',
 		Default = true,
 		Tooltip = 'Swaps to your sword on the server before hitting.'
+	})
+	Teleport = TPAura:CreateToggle({
+		Name = 'Teleport',
+		Default = true,
+		Tooltip = 'Really moves you next to far targets for each hit.\nNeeded because the server checks where it sees you.'
+	})
+	TpTime = TPAura:CreateSlider({
+		Name = 'Teleport wait',
+		Min = 30,
+		Max = 400,
+		Default = 150,
+		Suffix = 'ms',
+		Tooltip = 'How long to wait at the target before hitting, so the server sees you there.\nRaise it if you have high ping.'
+	})
+	GoBack = TPAura:CreateToggle({
+		Name = 'Go back',
+		Default = true,
+		Tooltip = 'Teleports you back where you were after each hit.'
 	})
 end)
