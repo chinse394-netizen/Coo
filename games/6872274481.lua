@@ -25502,6 +25502,7 @@ run(function()
 				end
 				local projReady = {}
 				local swapping = false
+				local swapStarted = 0
 				local shotIndex = 0
 				local hitRay = RaycastParams.new()
 				hitRay.FilterType = Enum.RaycastFilterType.Exclude
@@ -25684,6 +25685,10 @@ run(function()
 
 							if #plrs > 0 and not isFuryPotionInUse() then
 								local handItem = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+								if swapping and os.clock() - swapStarted > 1 then
+									-- A swap that never finished must not stop KillauraV2 for good
+									swapping = false
+								end
 								-- Don't grab the sword back while Fast hits is holding a projectile (that undid the swap
 								-- right away, so the shot went out while holding the sword and the server threw it away)
 								if not swapping and (lastTool ~= sword.tool or (handItem and handItem.Value ~= sword.tool)) then
@@ -25867,22 +25872,41 @@ run(function()
 													if #shots == 0 then
 														fastReport('No crossbow, bow, fireball, snowball or other projectile in your inventory')
 													end
-													if #shots > 0 then
+													-- Take the next item whose reload is over, so a slow crossbow doesn't block a ready snowball
+													local clock = os.clock()
+													local shot
+													for _ = 1, #shots do
 														shotIndex = shotIndex % #shots + 1
-														local shot = shots[shotIndex]
-														local clock = os.clock()
-														-- At most one shot every 0.45s: 2 swaps each stays under the 300 swaps a minute limit for good
-														if clock >= (projReady[shot.item.itemType] or 0) and clock - (projReady.lastShot or 0) >= 0.45 then
+														if clock >= (projReady[shots[shotIndex].item.itemType] or 0) then
+															shot = shots[shotIndex]
+															break
+														end
+													end
+													if shot then
+														if clock - (projReady.lastShot or 0) >= 0.25 then
 															projReady.lastShot = clock
 															-- Each item's own reload time
 															projReady[shot.item.itemType] = clock + (tonumber(shot.src.fireDelaySec) or 0.1)
 															swapping = true
+															swapStarted = clock
 															local swordTool = sword.tool
 															task.spawn(function()
 																fastReport('Swapping to '..shot.item.itemType)
 																local ok, err = pcall(function()
-																	-- Same as catsix: hold the projectile, fire, then go back to the sword
-																	switchItem(shot.tool, swapTime)
+																	-- Really take the item out: select its hotbar slot so you see it in your hand,
+																	-- hold it for the hold time, fire, then go back to the sword the same way
+																	local slot = getHotbar(shot.tool)
+																	if slot then
+																		-- Selecting the slot makes the game itself swap on the server (counts as one swap)
+																		table.insert(swapTimes, os.clock())
+																		bedwars.Store:dispatch({
+																			type = 'InventorySelectHotbarSlot',
+																			slot = slot
+																		})
+																	else
+																		switchItem(shot.tool, 0)
+																	end
+																	task.wait(swapTime)
 																	if entitylib.isAlive and v.RootPart and v.RootPart.Parent then
 																		fireShot(shot, v)
 																	end
@@ -25890,7 +25914,18 @@ run(function()
 																if not ok then
 																	fastReport('Error: '..tostring(err))
 																end
-																switchItem(swordTool, 0.05)
+																pcall(function()
+																	local swordSlot = getHotbar(swordTool)
+																	if swordSlot then
+																		table.insert(swapTimes, os.clock())
+																		bedwars.Store:dispatch({
+																			type = 'InventorySelectHotbarSlot',
+																			slot = swordSlot
+																		})
+																	else
+																		switchItem(swordTool, 0)
+																	end
+																end)
 																swapping = false
 															end)
 														end
@@ -26059,12 +26094,12 @@ run(function()
 		Tooltip = 'Between sword hits, swaps to your crossbow, bow, fireball,\nsnowball, gloop or other projectile, fires it at the target\nand swaps back. Uses each item\'s own reload time.'
 	})
 	FastSwapDelay = Killaura:CreateSlider({
-		Name = 'Fast hits swap delay',
-		Min = 0,
+		Name = 'Fast hits hold time',
+		Min = 30,
 		Max = 150,
-		Default = 100,
+		Default = 50,
 		Suffix = 'ms',
-		Tooltip = 'How long to hold the projectile before firing.\nRaise it if shots don\'t go through.'
+		Tooltip = 'How long you hold the bow (you can see it in your hand) before it fires and goes back to the sword.\nRaise it if the messages say the server rejected the shot.'
 	})
 	FastDebug = Killaura:CreateToggle({
 		Name = 'Fast hits messages',
