@@ -25896,15 +25896,14 @@ run(function()
 																	-- Really take the item out: select its hotbar slot so you see it in your hand,
 																	-- hold it for the hold time, fire, then go back to the sword the same way
 																	local slot = getHotbar(shot.tool)
+																	-- Swap on the server right away, and select the slot so you see it in your hand
+																	switchItem(shot.tool, 0)
 																	if slot then
-																		-- Selecting the slot makes the game itself swap on the server (counts as one swap)
 																		table.insert(swapTimes, os.clock())
 																		bedwars.Store:dispatch({
 																			type = 'InventorySelectHotbarSlot',
 																			slot = slot
 																		})
-																	else
-																		switchItem(shot.tool, 0)
 																	end
 																	task.wait(swapTime)
 																	if entitylib.isAlive and v.RootPart and v.RootPart.Parent then
@@ -25915,15 +25914,16 @@ run(function()
 																	fastReport('Error: '..tostring(err))
 																end
 																pcall(function()
+																	-- Sword back right away (this is what lets the next sword hit go out on time),
+																	-- then select its slot so your hand shows the sword again
 																	local swordSlot = getHotbar(swordTool)
+																	switchItem(swordTool, 0)
 																	if swordSlot then
 																		table.insert(swapTimes, os.clock())
 																		bedwars.Store:dispatch({
 																			type = 'InventorySelectHotbarSlot',
 																			slot = swordSlot
 																		})
-																	else
-																		switchItem(swordTool, 0)
 																	end
 																end)
 																swapping = false
