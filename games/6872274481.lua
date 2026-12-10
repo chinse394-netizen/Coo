@@ -28198,9 +28198,8 @@ run(function()
 		Tooltip = 'Swaps to your sword on the server before hitting.'
 	})
 	Teleport = TPAura:CreateToggle({
-		Name = 'Teleport',
-		Default = true,
-		Tooltip = 'Really moves you next to far targets for each hit.\nNeeded because the server checks where it sees you.'
+		Name = 'Teleport to target',
+		Tooltip = 'Off: you never move, but the server rejects hits from far away.\nOn: moves you next to far targets for each hit so the hits land.'
 	})
 	TpTime = TPAura:CreateSlider({
 		Name = 'Teleport wait',
