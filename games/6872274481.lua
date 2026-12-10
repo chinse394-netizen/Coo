@@ -9920,30 +9920,32 @@ end)
 	
 run(function()
 	local ShopTierBypass
-	local tiered, nexttier = {}, {}
-	
+	-- The game now builds each shop item fresh and hands back a copy, so there is no master
+	-- list to change. Instead we wrap the shop's getShopItem and strip the tier flag off every
+	-- item it returns, so nothing shows as needing a lower tier first.
+	local original
+
 	ShopTierBypass = vape.Categories.Utility:CreateModule({
 		Name = 'ShopTierBypass',
 		Function = function(callback)
 			if callback then
 				repeat task.wait() until store.shopLoaded or not ShopTierBypass.Enabled
-				if ShopTierBypass.Enabled then
-					for _, v in bedwars.Shop.ShopItems do
-						tiered[v] = v.tiered
-						nexttier[v] = v.nextTier
-						v.nextTier = nil
-						v.tiered = nil
+				if ShopTierBypass.Enabled and not original and bedwars.Shop then
+					original = bedwars.Shop.getShopItem
+					bedwars.Shop.getShopItem = function(...)
+						local item = original(...)
+						if type(item) == 'table' then
+							item.tiered = nil
+							item.nextTier = nil
+						end
+						return item
 					end
 				end
 			else
-				for i, v in tiered do
-					i.tiered = v
+				if original then
+					bedwars.Shop.getShopItem = original
+					original = nil
 				end
-				for i, v in nexttier do
-					i.nextTier = v
-				end
-				table.clear(nexttier)
-				table.clear(tiered)
 			end
 		end,
 		Tooltip = 'Lets you buy things like armor early.'
