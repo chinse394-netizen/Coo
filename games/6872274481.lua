@@ -9920,31 +9920,54 @@ end)
 	
 run(function()
 	local ShopTierBypass
-	-- The game now builds each shop item fresh and hands back a copy, so there is no master
-	-- list to change. Instead we wrap the shop's getShopItem and strip the tier flag off every
-	-- item it returns, so nothing shows as needing a lower tier first.
-	local original
+	-- The game builds the shop fresh each time and hands back copies, so there is no master
+	-- list to change. The shop list comes from getShop, and single buys go through getShopItem.
+	-- We wrap both and strip the tier flag off every item, so each tier shows as its own buyable
+	-- item (e.g. diamond pickaxe without owning iron first) instead of one slot that upgrades.
+	local origGetShop
+	local origGetItem
+
+	local function strip(item)
+		if type(item) == 'table' then
+			item.tiered = nil
+			item.nextTier = nil
+		end
+		return item
+	end
 
 	ShopTierBypass = vape.Categories.Utility:CreateModule({
 		Name = 'ShopTierBypass',
 		Function = function(callback)
 			if callback then
 				repeat task.wait() until store.shopLoaded or not ShopTierBypass.Enabled
-				if ShopTierBypass.Enabled and not original and bedwars.Shop then
-					original = bedwars.Shop.getShopItem
-					bedwars.Shop.getShopItem = function(...)
-						local item = original(...)
-						if type(item) == 'table' then
-							item.tiered = nil
-							item.nextTier = nil
+				if ShopTierBypass.Enabled and bedwars.Shop then
+					if not origGetShop and type(bedwars.Shop.getShop) == 'function' then
+						origGetShop = bedwars.Shop.getShop
+						bedwars.Shop.getShop = function(...)
+							local list = origGetShop(...)
+							if type(list) == 'table' then
+								for _, item in list do
+									strip(item)
+								end
+							end
+							return list
 						end
-						return item
+					end
+					if not origGetItem and type(bedwars.Shop.getShopItem) == 'function' then
+						origGetItem = bedwars.Shop.getShopItem
+						bedwars.Shop.getShopItem = function(...)
+							return strip(origGetItem(...))
+						end
 					end
 				end
 			else
-				if original then
-					bedwars.Shop.getShopItem = original
-					original = nil
+				if origGetShop then
+					bedwars.Shop.getShop = origGetShop
+					origGetShop = nil
+				end
+				if origGetItem then
+					bedwars.Shop.getShopItem = origGetItem
+					origGetItem = nil
 				end
 			end
 		end,
