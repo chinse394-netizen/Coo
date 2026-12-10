@@ -28316,8 +28316,10 @@ run(function()
 					end
 				end
 				table.clear(hidden)
+				-- Also hide on-screen HUDs that live outside the Render tab (StaffHUD, etc.)
+				local extraNames = {StaffHUD = true}
 				for _, module in vape.Modules do
-					if module ~= CleanVisuals and module.Enabled and module.Category == 'Render' then
+					if module ~= CleanVisuals and module.Enabled and (module.Category == 'Render' or extraNames[module.Name]) then
 						table.insert(hidden, module)
 						module:Toggle()
 					end
