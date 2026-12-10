@@ -28031,3 +28031,138 @@ run(function()
 		Tooltip = 'Shows what the bot is doing and its target\'s weak spots.'
 	})
 end)
+
+run(function()
+	-- TPAura: hits a target from any distance by telling the server we are standing right next to it
+	local TPAura
+	local Targets
+	local Range
+	local HitDelay
+	local Distance
+	local Swap
+	local AttackRemote = {FireServer = function() end}
+	task.spawn(function()
+		AttackRemote = bedwars.Client:Get(remotes.AttackEntity).instance
+	end)
+	-- The server only takes 300 sword events a minute (going over flags you), so count ours
+	local sentTimes = {}
+	local function sentLastMinute()
+		local clock = os.clock()
+		while sentTimes[1] and clock - sentTimes[1] > 61 do
+			table.remove(sentTimes, 1)
+		end
+		return #sentTimes
+	end
+
+	TPAura = vape.Categories.Blatant:CreateModule({
+		Name = 'TPAura',
+		Function = function(callback)
+			if not callback then
+				return
+			end
+			local nextHit = 0
+			repeat
+				local sword = store.tools.sword
+				local root = entitylib.isAlive and entitylib.character.RootPart
+				if sword and sword.tool and root and os.clock() >= nextHit and sentLastMinute() < 280 then
+					local plrs = entitylib.AllPosition({
+						Range = Range.Value,
+						Wallcheck = Targets.Walls.Enabled or nil,
+						Part = 'RootPart',
+						Players = Targets.Players.Enabled,
+						NPCs = Targets.NPCs.Enabled,
+						Limit = 25
+					})
+					-- Closest target first
+					local best, bestDist
+					for _, v in plrs do
+						if v.RootPart and v.Character and (v.Health or 1) > 0 then
+							local dist = (v.RootPart.Position - root.Position).Magnitude
+							if not bestDist or dist < bestDist then
+								best = v
+								bestDist = dist
+							end
+						end
+					end
+					if best then
+						local targetPos = best.RootPart.Position
+						-- Claim we stand a little in front of the target, on the side we are on
+						local flat = Vector3.new(root.Position.X - targetPos.X, 0, root.Position.Z - targetPos.Z)
+						local away = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(0, 0, 1)
+						local claimSelf = targetPos + away * Distance.Value
+						local dir = (targetPos - claimSelf).Unit
+						if Swap.Enabled then
+							local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+							if hand and hand.Value ~= sword.tool then
+								switchItem(sword.tool, 0)
+							end
+						end
+						local meta = bedwars.ItemMeta[sword.tool.Name]
+						local speed = meta and meta.sword and tonumber(meta.sword.attackSpeed) or 0.3
+						local ok = pcall(function()
+							bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
+							table.insert(sentTimes, os.clock())
+							AttackRemote:FireServer({
+								weapon = sword.tool,
+								chargedAttack = {chargeRatio = 0},
+								entityInstance = best.Character,
+								validate = {
+									raycast = {
+										cameraPosition = {value = claimSelf},
+										cursorDirection = {value = dir}
+									},
+									targetPosition = {value = targetPos},
+									selfPosition = {value = claimSelf}
+								}
+							})
+						end)
+						-- One hit per sword cooldown (plus the delay you set), so the server takes every one
+						nextHit = os.clock() + math.max(speed, HitDelay.Value / 1000)
+						if not ok then
+							nextHit = os.clock() + 0.1
+						end
+					end
+				end
+				task.wait()
+			until not TPAura.Enabled
+		end,
+		Tooltip = 'Hits the closest target from any range by sending the server\nthat you are standing right next to it.'
+	})
+	Targets = TPAura:CreateTargets({
+		Players = true,
+		NPCs = true
+	})
+	Range = TPAura:CreateSlider({
+		Name = 'Range',
+		Min = 10,
+		Max = 1000,
+		Default = 500,
+		Suffix = function(val)
+			return val == 1 and 'stud' or 'studs'
+		end
+	})
+	HitDelay = TPAura:CreateSlider({
+		Name = 'Delay between hits',
+		Min = 290,
+		Max = 600,
+		Default = 300,
+		Suffix = 'ms',
+		Tooltip = '300 is the fastest the server always takes.'
+	})
+	Distance = TPAura:CreateSlider({
+		Name = 'Claimed distance',
+		Min = 0,
+		Max = 10,
+		Default = 2,
+		Decimal = 10,
+		Suffix = function(val)
+			return val == 1 and 'stud' or 'studs'
+		end,
+		Tooltip = 'How far from the target we tell the server we are standing.'
+	})
+	Swap = TPAura:CreateToggle({
+		Name = 'Hold sword',
+		Default = true,
+		Tooltip = 'Swaps to your sword on the server before hitting.'
+	})
+end)
