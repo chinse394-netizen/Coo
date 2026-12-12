@@ -28340,3 +28340,59 @@ run(function()
 		Tooltip = 'Turns off every visual cheat while on and back on when off, with no notifications.'
 	})
 end)
+
+run(function()
+	-- AntiSuffocate: if a block ends up where your head is (someone boxes you in, or you
+	-- clutch into terrain), lifts you onto the nearest open spot so you don't take
+	-- suffocation damage or get stuck inside the block.
+	local AntiSuffocate
+	local Cooldown
+
+	local function cellBlocked(worldPos)
+		return getPlacedBlock(worldPos) ~= nil
+	end
+
+	AntiSuffocate = vape.Categories.Utility:CreateModule({
+		Name = 'AntiSuffocate',
+		Function = function(callback)
+			if callback then
+				local nextCheck = 0
+				AntiSuffocate:Clean(runService.Heartbeat:Connect(function()
+					if os.clock() < nextCheck then
+						return
+					end
+					if not entitylib.isAlive then
+						return
+					end
+					local root = entitylib.character.RootPart
+					if not root then
+						return
+					end
+					local pos = root.Position
+					-- A block sitting where your head or your middle is means you are stuck inside it
+					if cellBlocked(pos + Vector3.new(0, 1.5, 0)) or cellBlocked(pos) then
+						-- Step up until both the spot and the space above it are clear, then move there
+						for step = 1, 12 do
+							local target = pos + Vector3.new(0, 3 * step, 0)
+							if not cellBlocked(target) and not cellBlocked(target + Vector3.new(0, 1.5, 0)) then
+								root.CFrame = CFrame.new(target) * root.CFrame.Rotation
+								root.AssemblyLinearVelocity = Vector3.zero
+								break
+							end
+						end
+						nextCheck = os.clock() + (Cooldown.Value / 1000)
+					end
+				end))
+			end
+		end,
+		Tooltip = 'If a block traps your head, lifts you onto the nearest open spot so you do not suffocate.'
+	})
+	Cooldown = AntiSuffocate:CreateSlider({
+		Name = 'Cooldown',
+		Min = 0,
+		Max = 1000,
+		Default = 200,
+		Suffix = 'ms',
+		Tooltip = 'Wait time after moving you out, so it does not spam teleports.'
+	})
+end)
