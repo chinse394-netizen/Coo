@@ -2988,6 +2988,7 @@ run(function()
 	local usingAimlib = vape.Libraries.aimlib ~= nil
 	local prediction = vape.Libraries.aimlib or prediction
 	local projectileRemoteName = 'ProjectileFire'
+	local owlRemoteName
 
 	local rayCheck = RaycastParams.new()
 	rayCheck.FilterType = Enum.RaycastFilterType.Include
@@ -3396,13 +3397,21 @@ run(function()
 					if fireOk and fireRemote then
 						projectileRemoteName = fireRemote.Name
 					end
+					-- The owl shoots through its own remote, so grab its name to catch it in the hook too
+					local owlOk, owlRemote = pcall(function()
+						return bedwars.Client:Get('OwlFireProjectile').instance
+					end)
+					if owlOk and owlRemote then
+						owlRemoteName = owlRemote.Name
+					end
 					namecallHooked = true
 					namecall = hookmetamethod(game, '__namecall', newcclosure(function(...)
-						if not SilentAim.Enabled or (checkcaller and checkcaller()) or getnamecallmethod() ~= 'InvokeServer' then
+						local method = getnamecallmethod()
+						if not SilentAim.Enabled or (checkcaller and checkcaller()) or (method ~= 'InvokeServer' and method ~= 'FireServer') then
 							return namecall(...)
 						end
 						local remote = ...
-						if typeof(remote) == 'Instance' and remote.Name == projectileRemoteName then
+						if method == 'InvokeServer' and typeof(remote) == 'Instance' and remote.Name == projectileRemoteName then
 							local args = table.pack(select(2, ...))
 							local ok, newVelocity = pcall(solveSilent, args)
 							if ok and typeof(newVelocity) == 'Vector3' then
@@ -3411,6 +3420,23 @@ run(function()
 							end
 							local self = ...
 							return self.InvokeServer(self, table.unpack(args, 1, args.n))
+						end
+						-- Owl: fired through its own remote with a table {fromPosition, direction, initialVelocity}.
+						-- Re-aim it with the same solver, using the owl's bullet origin as the start point.
+						if owlRemoteName and method == 'FireServer' and typeof(remote) == 'Instance' and remote.Name == owlRemoteName then
+							local data = select(2, ...)
+							if type(data) == 'table' and typeof(data.fromPosition) == 'Vector3' and typeof(data.initialVelocity) == 'Vector3' then
+								local fake = {}
+								fake[3] = 'owl_projectile'
+								fake[4] = data.fromPosition
+								fake[6] = data.initialVelocity
+								local ok, newVelocity = pcall(solveSilent, fake)
+								if ok and typeof(newVelocity) == 'Vector3' then
+									data.direction = newVelocity
+									data.initialVelocity = newVelocity
+								end
+							end
+							return namecall(...)
 						end
 						return namecall(...)
 					end))
