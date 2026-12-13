@@ -28466,8 +28466,12 @@ run(function()
 					end
 					if best then
 						local targetPos = best.RootPart.Position
-						local dir = (targetPos - root.Position)
-						dir = dir.Magnitude > 0 and dir.Unit or Vector3.new(0, 0, 1)
+						-- Claim we are standing far from the target so the server rejects the hit for
+						-- range (no damage) but still logs it as an attack: that is a ghost hit
+						local flat = Vector3.new(root.Position.X - targetPos.X, 0, root.Position.Z - targetPos.Z)
+						local away = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(0, 0, 1)
+						local claimSelf = targetPos + away * 30
+						local dir = (targetPos - claimSelf).Unit
 						pcall(function()
 							AttackRemote:FireServer({
 								weapon = sword.tool,
@@ -28475,11 +28479,11 @@ run(function()
 								entityInstance = best.Character,
 								validate = {
 									raycast = {
-										cameraPosition = {value = root.Position},
+										cameraPosition = {value = claimSelf},
 										cursorDirection = {value = dir}
 									},
 									targetPosition = {value = targetPos},
-									selfPosition = {value = root.Position}
+									selfPosition = {value = claimSelf}
 								}
 							})
 						end)
