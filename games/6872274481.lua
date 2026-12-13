@@ -28422,3 +28422,95 @@ run(function()
 		Tooltip = 'Wait time after moving you out, so it does not spam teleports.'
 	})
 end)
+
+run(function()
+	-- GhostKA: does only ghost hits (spams the attack faster than the hit cooldown, so the
+	-- hits never register as damage). Made for farming frosty hammer crystals, where each
+	-- swing counts. Hold the frosty hammer and turn it on near a target.
+	local GhostKA
+	local Targets
+	local Range
+	local HitsPerSecond
+	local AttackRemote = {FireServer = function() end}
+	task.spawn(function()
+		AttackRemote = bedwars.Client:Get(remotes.AttackEntity).instance
+	end)
+
+	GhostKA = vape.Categories.Blatant:CreateModule({
+		Name = 'GhostKA',
+		Function = function(callback)
+			if not callback then
+				return
+			end
+			local nextHit = 0
+			repeat
+				local sword = store.tools.sword
+				local root = entitylib.isAlive and entitylib.character.RootPart
+				if sword and sword.tool and root and os.clock() >= nextHit then
+					local plrs = entitylib.AllPosition({
+						Range = Range.Value,
+						Part = 'RootPart',
+						Players = Targets.Players.Enabled,
+						NPCs = Targets.NPCs.Enabled,
+						Limit = 25
+					})
+					local best, bestDist
+					for _, v in plrs do
+						if v.RootPart and v.Character and (v.Health or 1) > 0 then
+							local dist = (v.RootPart.Position - root.Position).Magnitude
+							if not bestDist or dist < bestDist then
+								best = v
+								bestDist = dist
+							end
+						end
+					end
+					if best then
+						local targetPos = best.RootPart.Position
+						local dir = (targetPos - root.Position)
+						dir = dir.Magnitude > 0 and dir.Unit or Vector3.new(0, 0, 1)
+						pcall(function()
+							AttackRemote:FireServer({
+								weapon = sword.tool,
+								chargedAttack = {chargeRatio = 0},
+								entityInstance = best.Character,
+								validate = {
+									raycast = {
+										cameraPosition = {value = root.Position},
+										cursorDirection = {value = dir}
+									},
+									targetPosition = {value = targetPos},
+									selfPosition = {value = root.Position}
+								}
+							})
+						end)
+						-- No cooldown respect on purpose: that is what makes them ghost hits
+						nextHit = os.clock() + (1 / math.max(HitsPerSecond.Value, 1))
+					end
+				end
+				task.wait()
+			until not GhostKA.Enabled
+		end,
+		Tooltip = 'Only ghost hits (spams the attack past the cooldown, no damage).\nFor farming frosty hammer crystals.'
+	})
+	Targets = GhostKA:CreateTargets({
+		Players = true,
+		NPCs = true
+	})
+	Range = GhostKA:CreateSlider({
+		Name = 'Range',
+		Min = 5,
+		Max = 25,
+		Default = 14,
+		Decimal = 10,
+		Suffix = function(val)
+			return val == 1 and 'stud' or 'studs'
+		end
+	})
+	HitsPerSecond = GhostKA:CreateSlider({
+		Name = 'Hits per second',
+		Min = 1,
+		Max = 60,
+		Default = 20,
+		Tooltip = 'The server only takes about 300 attacks a minute (5 a second) before it flags you.\nHigher farms faster but risks a kick.'
+	})
+end)
