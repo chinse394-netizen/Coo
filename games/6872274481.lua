@@ -6941,15 +6941,23 @@ run(function()
 	
 			task.spawn(function()
 				if Rank.Enabled and ent.Player then
-				local rank = getCachedAsyncValue(store.rank, ent.Player)
-				local rankMeta = rank and bedwars.RankMeta and bedwars.RankMeta[rank]
-				if not rankMeta or not rankMeta.image then return end
+					-- The rank loads from the server a moment after the tag is made, so keep
+					-- checking until it resolves instead of giving up on the first (empty) read
+					local rank, rankMeta
+					for _ = 1, 40 do
+						rank = getCachedAsyncValue(store.rank, ent.Player)
+						rankMeta = rank and bedwars.RankMeta and bedwars.RankMeta[rank]
+						if rankMeta and rankMeta.image then break end
+						task.wait(0.1)
+					end
+					if not rankMeta or not rankMeta.image then return end
+					if not nametag or not nametag.Parent then return end
 					local Icon = Instance.new('ImageLabel')
 					Icon.Name = 'RankIcon'
 					Icon.Size = UDim2.fromOffset(30, 30)
-				Icon.Position = UDim2.fromOffset(textSize.X + 10, -4)
+					Icon.Position = UDim2.fromOffset(textSize.X + 10, -4)
 					Icon.BackgroundTransparency = 1
-				Icon.Image = rankMeta.image
+					Icon.Image = rankMeta.image
 					Icon.Parent = nametag
 				end
 			end)
@@ -7210,11 +7218,9 @@ run(function()
 					end))
 				end
 			if Loop[methodused] then
-				local lastUpdate = 0
-				NameTags:Clean(runService.Heartbeat:Connect(function()
-					local now = os.clock()
-					if now - lastUpdate < 0.05 then return end
-					lastUpdate = now
+				-- Position on every rendered frame with no throttle, so the tag sticks to the
+				-- player smoothly instead of updating at 20Hz and jittering as you move.
+				NameTags:Clean(runService.RenderStepped:Connect(function()
 					Loop[methodused]()
 				end))
 				end
@@ -7458,9 +7464,17 @@ run(function()
 	
 			task.spawn(function()
 				if Rank.Enabled and ent.Player then
-					local rank = getCachedAsyncValue(store.rank, ent.Player)
-					local rankMeta = rank and bedwars.RankMeta and bedwars.RankMeta[rank]
+					-- The rank loads from the server a moment after the tag is made, so keep
+					-- checking until it resolves instead of giving up on the first (empty) read
+					local rank, rankMeta
+					for _ = 1, 40 do
+						rank = getCachedAsyncValue(store.rank, ent.Player)
+						rankMeta = rank and bedwars.RankMeta and bedwars.RankMeta[rank]
+						if rankMeta and rankMeta.image then break end
+						task.wait(0.1)
+					end
 					if not rankMeta or not rankMeta.image then return end
+					if not nametag or not nametag.Parent then return end
 					local Icon = Instance.new('ImageLabel')
 					Icon.Name = 'RankIcon'
 					Icon.Size = UDim2.fromOffset(30, 30)
@@ -7744,11 +7758,9 @@ run(function()
 					end))
 				end
 			if Loop[methodused] then
-				local lastUpdate = 0
-				NameTags:Clean(runService.Heartbeat:Connect(function()
-					local now = os.clock()
-					if now - lastUpdate < 0.05 then return end
-					lastUpdate = now
+				-- Position on every rendered frame with no throttle, so the tag sticks to the
+				-- player smoothly instead of updating at 20Hz and jittering as you move.
+				NameTags:Clean(runService.RenderStepped:Connect(function()
 					Loop[methodused]()
 				end))
 				end
