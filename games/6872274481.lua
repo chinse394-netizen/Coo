@@ -3198,8 +3198,26 @@ run(function()
 		end
 
 		local pearl = projType == 'telepearl'
-		local rawVel = pearl and Vector3.zero or (plr.RootPart.AssemblyLinearVelocity or plr.RootPart.Velocity or Vector3.zero)
 		local _velKey = tostring(plr)
+		-- Other players' AssemblyLinearVelocity is network-replicated and often reads stale or
+		-- zero, so the aim did not lead them and shots landed behind. Measure their real speed
+		-- from how far the root actually moved since last frame instead.
+		local _velNow = tick()
+		local rawVel
+		if pearl then
+			rawVel = Vector3.zero
+		else
+			local prevPos = _saVelStamp[_velKey]
+			local nowPos = plr.RootPart.Position
+			if type(prevPos) == 'table' and _velNow > prevPos.t then
+				local dt = _velNow - prevPos.t
+				if dt > 0 and dt < 0.5 then
+					rawVel = (nowPos - prevPos.pos) / dt
+				end
+			end
+			_saVelStamp[_velKey] = {pos = nowPos, t = _velNow}
+			rawVel = rawVel or plr.RootPart.AssemblyLinearVelocity or Vector3.zero
+		end
 		-- Keep the last few velocity samples and average them. One raw frame spikes hard when
 		-- the target changes direction, which threw the lead off and made arrows miss wide.
 		local _now = tick()
