@@ -504,6 +504,55 @@ local sortmethods = {
 		return angle < angle2
 	end
 }
+-- Real movement speed of every entity, measured from its position each frame. Replicated
+-- velocity is often zero or stale for other players, and NPCs the game moves by CFrame
+-- report none at all, so leading a shot with it aims where the target was.
+local measuredVel = setmetatable({}, {__mode = 'k'})
+local measuredPos = setmetatable({}, {__mode = 'k'})
+local measuredTime = setmetatable({}, {__mode = 'k'})
+vape:Clean(runService.RenderStepped:Connect(function()
+	local now = tick()
+	for _, ent in entitylib.List do
+		local key = ent.Character
+		local root = ent.RootPart
+		if key and root then
+			local pos = root.Position
+			local prevPos = measuredPos[key]
+			local prevTime = measuredTime[key]
+			if prevPos and prevTime then
+				local dt = now - prevTime
+				if dt > 0 and dt < 0.3 then
+					local inst = (pos - prevPos) / dt
+					-- A huge jump is a teleport or respawn, not movement, so start fresh.
+					if inst.Magnitude > 150 then
+						measuredVel[key] = nil
+					else
+						local cur = measuredVel[key]
+						measuredVel[key] = cur and cur:Lerp(inst, 0.35) or inst
+					end
+				end
+			end
+			measuredPos[key] = pos
+			measuredTime[key] = now
+		end
+	end
+end))
+local function getMeasuredVelocity(ent)
+	local v = ent.Character and measuredVel[ent.Character]
+	if v then
+		return v
+	end
+	return ent.RootPart and ent.RootPart.AssemblyLinearVelocity or Vector3.zero
+end
+-- Replicated velocity when it shows movement (keeps player hit timing exactly as tuned),
+-- measured velocity when it reads still, which covers NPCs the game moves by CFrame.
+local function getHitVelocity(ent)
+	local rep = ent.RootPart and ent.RootPart.AssemblyLinearVelocity or Vector3.zero
+	if Vector3.new(rep.X, 0, rep.Z).Magnitude > 0.5 then
+		return rep
+	end
+	return getMeasuredVelocity(ent)
+end
 -- Shared aim helpers used by SilentAim and ProjectileAimbot. They live at file level
 -- (not inside one module) so every module in this file can see them.
 local splashParams = RaycastParams.new()
@@ -707,12 +756,10 @@ run(function()
 				humrootpart = waitForChildOfType(char, 'PrimaryPart', 10, true)
 				head = humrootpart
 			end
-			local updateobjects = plr and plr ~= lplr and {
-				char:WaitForChild('ArmorInvItem_0', 5),
-				char:WaitForChild('ArmorInvItem_1', 5),
-				char:WaitForChild('ArmorInvItem_2', 5),
-				char:WaitForChild('HandInvItem', 5)
-			} or {}
+			-- Other players' gear values are named 'Public...' on our client. The old names never
+			-- show up, so waiting on them here held every enemy out of the list for ~20 seconds
+			-- after they spawned. Now we just keep the names and hook them without blocking.
+			local updateobjects = plr and plr ~= lplr and {'ArmorInvItem_0', 'ArmorInvItem_1', 'ArmorInvItem_2', 'HandInvItem'} or {}
 
 			if hum and humrootpart then
 				local entity = {
@@ -753,15 +800,19 @@ run(function()
 						end))
 					end
 
-					for _, v in updateobjects do
-						table.insert(entity.Connections, v:GetPropertyChangedSignal('Value'):Connect(function()
-							task.delay(0.1, function()
-								if bedwars.getInventory then
-									store.inventories[plr] = bedwars.getInventory(plr)
-									entitylib.Events.EntityUpdated:Fire(entity)
-								end
-							end)
-						end))
+					for _, name in updateobjects do
+						task.spawn(function()
+							local v = char:FindFirstChild('Public'..name) or char:FindFirstChild(name) or char:WaitForChild('Public'..name, 10)
+							if not v or not char.Parent then return end
+							table.insert(entity.Connections, v:GetPropertyChangedSignal('Value'):Connect(function()
+								task.delay(0.1, function()
+									if bedwars.getInventory then
+										store.inventories[plr] = bedwars.getInventory(plr)
+										entitylib.Events.EntityUpdated:Fire(entity)
+									end
+								end)
+							end))
+						end)
 					end
 
 					if plr then
@@ -2798,6 +2849,9 @@ run(function()
 	local nextScan = 0
 	local dodgeDir = nil
 	local dodgeUntil = 0
+	-- Parts spawned since AutoDodge turned on, with the time they appeared. Projectiles are
+	-- always spawned, so watching new parts is enough and avoids sweeping the whole map.
+	local watched = {}
 
 	AutoDodge = vape.Categories.Blatant:CreateModule({
 		Name = 'AutoDodge',
@@ -2806,6 +2860,12 @@ run(function()
 				nextScan = 0
 				dodgeDir = nil
 				dodgeUntil = 0
+				table.clear(watched)
+				AutoDodge:Clean(workspace.DescendantAdded:Connect(function(obj)
+					if obj:IsA('BasePart') then
+						watched[obj] = os.clock()
+					end
+				end))
 				AutoDodge:Clean(runService.RenderStepped:Connect(function()
 					if not entitylib.isAlive then
 						dodgeDir = nil
@@ -2820,8 +2880,11 @@ run(function()
 						nextScan = now + 0.04
 						local bestTime
 						local bestDir
-						for _, obj in workspace:GetDescendants() do
-							if obj:IsA('BasePart') then
+						for obj, addedAt in watched do
+							-- Projectiles live a few seconds at most, so forget old or removed parts.
+							if now - addedAt > 6 or not obj.Parent then
+								watched[obj] = nil
+							else
 								local vel = obj.AssemblyLinearVelocity
 								local speed = vel.Magnitude
 								-- Arrows and thrown projectiles move fast, which skips the static map parts.
@@ -2886,6 +2949,7 @@ run(function()
 				end))
 			else
 				dodgeDir = nil
+				table.clear(watched)
 			end
 		end,
 		Tooltip = 'auto sidesteps incoming arrows n projectiles\nchecks for ground first so it never dodges u into the void'
@@ -3117,6 +3181,12 @@ run(function()
 	local updateRandomizeVisibility
 	local PingComp
 	local PredictionScale
+	-- When on, the tuning sliders are ignored and fixed values are used, so every user's
+	-- aim behaves the same no matter what is saved in their own config.
+	local BuiltIn
+	local function builtIn()
+		return BuiltIn and BuiltIn.Enabled
+	end
 	-- When false the aim uses the speed of the shot the game sent (your real draw).
 	-- When true it assumes a fully charged arrow, which the server only gives if the draw time is sent too.
 	local AUTOCHARGE_CHANGES_SPEED = false
@@ -3280,6 +3350,42 @@ run(function()
 		end)
 	end
 
+	-- Up to 3 targets inside the FOV, best first (same filters and order as EntityMouse).
+	local function getSilentCandidates()
+		local list = {}
+		if not entitylib.isAlive then return list end
+		local mouse = getMousePosition()
+		local fov = FOV.Value
+		local players = Targets.Players.Enabled
+		local npcs = (Targets.NPCs and Targets.NPCs.Enabled) or false
+		for _, v in entitylib.List do
+			if not players and v.Player then continue end
+			if not npcs and v.NPC then continue end
+			if not v.Targetable or not v.RootPart then continue end
+			local position, vis = gameCamera:WorldToViewportPoint(v.RootPart.Position)
+			if not vis then continue end
+			local mag = (mouse - Vector2.new(position.X, position.Y)).Magnitude
+			if mag > fov then continue end
+			if entitylib.isVulnerable(v) then
+				table.insert(list, {Entity = v, Magnitude = v.Target and -1 or mag})
+			end
+		end
+		if #list > 1 then
+			local sorter = aimSortMethod(SortMethod.Value or 'Cursor')
+			local ok = sorter and pcall(table.sort, list, sorter)
+			if not ok then
+				table.sort(list, function(a, b)
+					return a.Magnitude < b.Magnitude
+				end)
+			end
+		end
+		local out = {}
+		for i = 1, math.min(3, #list) do
+			out[i] = list[i].Entity
+		end
+		return out
+	end
+
 	local function solveSilent(args)
 		local origin, velocity, projType = args[4], args[6], args[3]
 		shotTool, shotProj = args[1], projType
@@ -3326,212 +3432,210 @@ run(function()
 		if gravity == nil then gravity = 196.2 end
 		if gravity < 1 then gravity = 0 end
 
-		local plr = entitylib.EntityMouse({
-			Part = 'RootPart',
-			Range = FOV.Value,
-			Players = Targets.Players.Enabled,
-			NPCs = (Targets.NPCs and Targets.NPCs.Enabled) or false,
-			Wallcheck = false,
-			Sort = aimSortMethod(SortMethod.Value or 'Cursor'),
-			Origin = origin,
-		})
-		if not plr then return end
+		-- Try the best few targets in order. If the best one can't be hit (out of range or no
+		-- clear path), aim at the next one instead of letting the shot fly out unaimed.
+		local function solveFor(plr)
 
-		local targetBodyPart = getTargetPart(plr)
-		if not targetBodyPart then return end
+			local targetBodyPart = getTargetPart(plr)
+			if not targetBodyPart then return end
 
-		local dist = (targetBodyPart.Position - origin).Magnitude
-		if dist > Range.Value then return end
+			local dist = (targetBodyPart.Position - origin).Magnitude
+			if dist > (builtIn() and 500 or Range.Value) then return end
 
-		local playerGravity = workspace.Gravity
-		local balloons = plr.Character and plr.Character:GetAttribute('InflatedBalloons')
-		if balloons and balloons > 0 then
-			playerGravity = balloonGravity(balloons, plr.Character)
-		end
-		if plr.Character and plr.Character.PrimaryPart and plr.Character.PrimaryPart:FindFirstChild('rbxassetid://8200754399') then
-			playerGravity = 6
-		end
+			local playerGravity = workspace.Gravity
+			local balloons = plr.Character and plr.Character:GetAttribute('InflatedBalloons')
+			if balloons and balloons > 0 then
+				playerGravity = balloonGravity(balloons, plr.Character)
+			end
+			if plr.Character and plr.Character.PrimaryPart and plr.Character.PrimaryPart:FindFirstChild('rbxassetid://8200754399') then
+				playerGravity = 6
+			end
 
-		local pearl = projType == 'telepearl'
-		local _velKey = tostring(plr)
-		-- Use the per-frame measured speed tracked in the render loop. Measuring only at shot
-		-- time was wrong when shots were spaced out, which is why it hit well in a spray but
-		-- missed on single shots. Fall back to the replicated velocity if we have none yet.
-		local rawVel
-		if pearl then
-			rawVel = Vector3.zero
-		else
-			rawVel = (plr.Character and trackedVel[plr.Character]) or plr.RootPart.AssemblyLinearVelocity or Vector3.zero
-		end
-		-- Keep the last few velocity samples and average them. One raw frame spikes hard when
-		-- the target changes direction, which threw the lead off and made arrows miss wide.
-		local _now = tick()
-		local hist = _saVelHistory[_velKey]
-		if type(hist) ~= 'table' then
-			hist = {}
-			_saVelHistory[_velKey] = hist
-		end
-		table.insert(hist, {t = _now, v = rawVel})
-		while hist[1] and _now - hist[1].t > 0.22 do
-			table.remove(hist, 1)
-		end
-		local _sum = Vector3.zero
-		for _, sample in hist do
-			_sum += sample.v
-		end
-		local smoothVel = #hist > 0 and (_sum / #hist) or rawVel
-
-		local aimTarget = targetBodyPart.Position
-		if tostring(projType):find('fireball') then
-			aimTarget = splashAimPoint(plr.RootPart, plr.HipHeight) or aimTarget
-		end
-		local _map = workspace:FindFirstChild('Map')
-		if _map then rayCheck.FilterDescendantsInstances = {_map} end
-		-- The server's projectile lifetime decides whether a long shot can still land. The
-		-- shorter client-side prediction lifetime (and a flat 120-stud cap) rejected far shots.
-		local lifetime = tonumber(meta.lifetimeSec) or tonumber(meta.predictionLifetimeSec) or 5
-		-- args[4] is already the spawn position the server simulates from (the bow offset is
-		-- applied before the remote is called), so aim straight from it.
-		local spawnPos = origin
-		local airFlag = (plr.Humanoid and plr.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(rawVel.Y) > 0.01
-		local velUsed = smoothVel * (PredictionScale.Value / 100)
-		-- On the ground the target is not really gaining or losing height, so drop the vertical
-		-- lead. The small up-and-down noise in their velocity was nudging the aim off. Keep the
-		-- full lead while they are in the air, where they really do move up and down.
-		if not airFlag then
-			velUsed = Vector3.new(velUsed.X, 0, velUsed.Z)
-		end
-		-- What we see of the target is already behind where the server has it, and the shot
-		-- also takes time to reach the server. Lead the target sideways by that amount.
-		local pingLead = 0
-		local pingOk, ping = pcall(function()
-			return lplr:GetNetworkPing()
-		end)
-		if pingOk and type(ping) == 'number' then
-			if usingAimlib then
-				-- aimlib already leads by our ping inside its solver; 100% = just that, the slider only adds or removes on top
-				pingLead = math.clamp(ping * ((PingComp.Value - 100) / 100), -0.15, 0.35)
+			local pearl = projType == 'telepearl'
+			local _velKey = tostring(plr)
+			-- Use the per-frame measured speed tracked in the render loop. Measuring only at shot
+			-- time was wrong when shots were spaced out, which is why it hit well in a spray but
+			-- missed on single shots. Fall back to the replicated velocity if we have none yet.
+			local rawVel
+			if pearl then
+				rawVel = Vector3.zero
 			else
-				pingLead = math.clamp(ping * (PingComp.Value / 100), 0, 0.35)
+				rawVel = (plr.Character and trackedVel[plr.Character]) or plr.RootPart.AssemblyLinearVelocity or Vector3.zero
 			end
-		end
-		local leadOffset = Vector3.new(velUsed.X, 0, velUsed.Z) * pingLead
-		local function aimAt(point, arc)
-			local c1, i1, f1 = prediction.SolveTrajectory(spawnPos, projSpeed, gravity, point + leadOffset, velUsed, playerGravity, plr.HipHeight, plr.Jumping and 42.6 or nil, rayCheck, airFlag, plr.RootPart.Position + leadOffset, plr.RootPart, nil, true, arc)
-			if not c1 then return nil end
-			return c1, f1, spawnPos, i1
-		end
-		local headOnly = tostring(projType):lower():find('headhunter', 1, true) ~= nil
-			or (typeof(args[1]) == 'Instance' and args[1].Name:lower():find('headhunter', 1, true) ~= nil)
-			-- Head target mode should actually only aim at the head, not fall back to the body
-			or TargetPart.Value == 'Head'
-		local body = plr.Character
-		local preferred = targetBodyPart
-		if not preferred:IsA('BasePart') or not shotBodyParts[preferred.Name] then
-			preferred = body and (body:FindFirstChild('UpperTorso') or body:FindFirstChild('Torso') or body:FindFirstChild('Head'))
-		end
-		local names = headOnly and {'Head'} or {
-			'Head', 'UpperTorso', 'Torso',
-			'LeftUpperArm', 'RightUpperArm',
-			'LeftLowerArm', 'RightLowerArm',
-			'LeftHand', 'RightHand',
-			'Left Arm', 'Right Arm'
-		}
-		local parts, seen = {}, {}
-		local function addPart(part)
-			if part and not seen[part] and partTakesProjectiles(part) then
-				seen[part] = true
-				table.insert(parts, part)
+			-- Keep the last few velocity samples and average them. One raw frame spikes hard when
+			-- the target changes direction, which threw the lead off and made arrows miss wide.
+			local _now = tick()
+			local hist = _saVelHistory[_velKey]
+			if type(hist) ~= 'table' then
+				hist = {}
+				_saVelHistory[_velKey] = hist
 			end
-		end
-		if headOnly then
-			addPart(body and body:FindFirstChild('Head'))
-		else
-			if preferred and table.find(names, preferred.Name) then
-				addPart(preferred)
+			table.insert(hist, {t = _now, v = rawVel})
+			while hist[1] and _now - hist[1].t > 0.22 do
+				table.remove(hist, 1)
 			end
-			for _, name in names do
-				addPart(body and body:FindFirstChild(name))
+			local _sum = Vector3.zero
+			for _, sample in hist do
+				_sum += sample.v
 			end
-		end
-		local calc, flightTime, impact
-		local checks, solves = 0, 0
-		local fallbackCalc, fallbackTime, fallbackImpact
-		local function tryPoint(point)
-			-- Arc 1 is the flat shot, tried first. Arc 2 is the high lob, needed for long range
-			-- where a slow arrow can't reach flat (and for coming down over a block edge).
-			for arc = 1, 2 do
-				if checks >= 220 or solves >= 44 then return false end
-				checks += 1
-				solves += 1
-				local c, f, shotStart, i = aimAt(point, arc)
-				if c and f and f > 0 and f <= lifetime then
-					local delta = c - spawnPos
-					if delta.Magnitude > 0.01 then
-						if prediction.IsTrajectoryClear(shotStart, delta.Unit * projSpeed, gravity, f, rayCheck) then
-							calc, flightTime, impact = c, f, i
-							return true
-						end
-						if not fallbackCalc then
-							fallbackCalc, fallbackTime, fallbackImpact = c, f, i
-						end
-					end
-				end
-			end
-			return false
-		end
-		for _, part in parts do
-			if tryPoint(part.Position) then break end
-		end
-		if not calc then
-			local passes = {
-				{{0, 0}, {-0.46, 0}, {0.46, 0}, {0, -0.46}, {0, 0.46}},
-				{{-0.46, -0.46}, {-0.46, 0.46}, {0.46, -0.46}, {0.46, 0.46}},
-				{{-0.23, 0}, {0.23, 0}, {0, -0.23}, {0, 0.23},
-				 {-0.23, -0.46}, {0.23, -0.46}, {-0.23, 0.46}, {0.23, 0.46},
-				 {-0.46, -0.23}, {-0.46, 0.23}, {0.46, -0.23}, {0.46, 0.23}}
-			}
-			for _, offsets in passes do
-				if calc or checks >= 220 or solves >= 44 then break end
-				for _, part in parts do
-					if calc or checks >= 220 or solves >= 44 then break end
-					local direction = part.CFrame:PointToObjectSpace(spawnPos)
-					local faceX = math.abs(direction.X / math.max(part.Size.X, 0.01))
-						> math.abs(direction.Z / math.max(part.Size.Z, 0.01))
-					local face = (faceX and direction.X or direction.Z) >= 0 and 0.48 or -0.48
-					for _, offset in offsets do
-						local localPoint = faceX
-							and Vector3.new(part.Size.X * face, part.Size.Y * offset[2], part.Size.Z * offset[1])
-							or Vector3.new(part.Size.X * offset[1], part.Size.Y * offset[2], part.Size.Z * face)
-						if tryPoint(part.CFrame:PointToWorldSpace(localPoint)) then break end
-						if checks >= 220 or solves >= 44 then break end
-					end
-				end
-			end
-		end
-		-- No fully clear arc: still aim at the target rather than leave the shot unaimed.
-		if not calc and fallbackCalc then
-			calc, flightTime, impact = fallbackCalc, fallbackTime, fallbackImpact
-		end
-		if not calc or not flightTime then return end
+			local smoothVel = #hist > 0 and (_sum / #hist) or rawVel
 
-		if targetinfo and targetinfo.Targets then
-			targetinfo.Targets[plr] = tick() + 1
-		end
-
-		-- Tell aimlib we shot at them, so it can measure our real delay and spread from the result
-		if usingAimlib then
-			pcall(prediction.trackShot, plr.RootPart)
-			pcall(function()
-				local push = meta.knockback
-				local dir = bedwars.KnockbackUtil.getDirection(plr.RootPart.Position, origin)
-				if dir.Magnitude > 0 and not (push and push.disabled) then
-					prediction.expectkb(plr.RootPart, workspace:GetServerTimeNow() + flightTime, bedwars.KnockbackUtil.calculateKnockbackVelocity(dir, 1, push), push)
-				end
+			local aimTarget = targetBodyPart.Position
+			if tostring(projType):find('fireball') then
+				aimTarget = splashAimPoint(plr.RootPart, plr.HipHeight) or aimTarget
+			end
+			local _map = workspace:FindFirstChild('Map')
+			if _map then rayCheck.FilterDescendantsInstances = {_map} end
+			-- The server's projectile lifetime decides whether a long shot can still land. The
+			-- shorter client-side prediction lifetime (and a flat 120-stud cap) rejected far shots.
+			local lifetime = tonumber(meta.lifetimeSec) or tonumber(meta.predictionLifetimeSec) or 5
+			-- args[4] is already the spawn position the server simulates from (the bow offset is
+			-- applied before the remote is called), so aim straight from it.
+			local spawnPos = origin
+			local airFlag = (plr.Humanoid and plr.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(rawVel.Y) > 0.01
+			local velUsed = smoothVel * ((builtIn() and 100 or PredictionScale.Value) / 100)
+			-- On the ground the target is not really gaining or losing height, so drop the vertical
+			-- lead. The small up-and-down noise in their velocity was nudging the aim off. Keep the
+			-- full lead while they are in the air, where they really do move up and down.
+			if not airFlag then
+				velUsed = Vector3.new(velUsed.X, 0, velUsed.Z)
+			end
+			-- What we see of the target is already behind where the server has it, and the shot
+			-- also takes time to reach the server. Lead the target sideways by that amount.
+			local pingLead = 0
+			local pingOk, ping = pcall(function()
+				return lplr:GetNetworkPing()
 			end)
-		end
+			if pingOk and type(ping) == 'number' then
+				if usingAimlib then
+					-- aimlib already leads by our ping inside its solver; 100% = just that, the slider only adds or removes on top
+					pingLead = math.clamp(ping * (((builtIn() and 100 or PingComp.Value) - 100) / 100), -0.15, 0.35)
+				else
+					pingLead = math.clamp(ping * ((builtIn() and 100 or PingComp.Value) / 100), 0, 0.35)
+				end
+			end
+			local leadOffset = Vector3.new(velUsed.X, 0, velUsed.Z) * pingLead
+			local function aimAt(point, arc)
+				local c1, i1, f1 = prediction.SolveTrajectory(spawnPos, projSpeed, gravity, point + leadOffset, velUsed, playerGravity, plr.HipHeight, plr.Jumping and 42.6 or nil, rayCheck, airFlag, plr.RootPart.Position + leadOffset, plr.RootPart, nil, true, arc)
+				if not c1 then return nil end
+				return c1, f1, spawnPos, i1
+			end
+			local headOnly = tostring(projType):lower():find('headhunter', 1, true) ~= nil
+				or (typeof(args[1]) == 'Instance' and args[1].Name:lower():find('headhunter', 1, true) ~= nil)
+				-- Head target mode should actually only aim at the head, not fall back to the body
+				or TargetPart.Value == 'Head'
+			local body = plr.Character
+			local preferred = targetBodyPart
+			if not preferred:IsA('BasePart') or not shotBodyParts[preferred.Name] then
+				preferred = body and (body:FindFirstChild('UpperTorso') or body:FindFirstChild('Torso') or body:FindFirstChild('Head'))
+			end
+			local names = headOnly and {'Head'} or {
+				'Head', 'UpperTorso', 'Torso',
+				'LeftUpperArm', 'RightUpperArm',
+				'LeftLowerArm', 'RightLowerArm',
+				'LeftHand', 'RightHand',
+				'Left Arm', 'Right Arm'
+			}
+			local parts, seen = {}, {}
+			local function addPart(part)
+				if part and not seen[part] and partTakesProjectiles(part) then
+					seen[part] = true
+					table.insert(parts, part)
+				end
+			end
+			if headOnly then
+				addPart(body and body:FindFirstChild('Head'))
+			else
+				if preferred and table.find(names, preferred.Name) then
+					addPart(preferred)
+				end
+				for _, name in names do
+					addPart(body and body:FindFirstChild(name))
+				end
+			end
+			local calc, flightTime, impact
+			local checks, solves = 0, 0
+			local fallbackCalc, fallbackTime, fallbackImpact
+			local function tryPoint(point)
+				-- Arc 1 is the flat shot, tried first. Arc 2 is the high lob, needed for long range
+				-- where a slow arrow can't reach flat (and for coming down over a block edge).
+				for arc = 1, 2 do
+					if checks >= 220 or solves >= 44 then return false end
+					checks += 1
+					solves += 1
+					local c, f, shotStart, i = aimAt(point, arc)
+					if c and f and f > 0 and f <= lifetime then
+						local delta = c - spawnPos
+						if delta.Magnitude > 0.01 then
+							if prediction.IsTrajectoryClear(shotStart, delta.Unit * projSpeed, gravity, f, rayCheck) then
+								calc, flightTime, impact = c, f, i
+								return true
+							end
+							if not fallbackCalc then
+								fallbackCalc, fallbackTime, fallbackImpact = c, f, i
+							end
+						end
+					end
+				end
+				return false
+			end
+			for _, part in parts do
+				if tryPoint(part.Position) then break end
+			end
+			if not calc then
+				local passes = {
+					{{0, 0}, {-0.46, 0}, {0.46, 0}, {0, -0.46}, {0, 0.46}},
+					{{-0.46, -0.46}, {-0.46, 0.46}, {0.46, -0.46}, {0.46, 0.46}},
+					{{-0.23, 0}, {0.23, 0}, {0, -0.23}, {0, 0.23},
+					 {-0.23, -0.46}, {0.23, -0.46}, {-0.23, 0.46}, {0.23, 0.46},
+					 {-0.46, -0.23}, {-0.46, 0.23}, {0.46, -0.23}, {0.46, 0.23}}
+				}
+				for _, offsets in passes do
+					if calc or checks >= 220 or solves >= 44 then break end
+					for _, part in parts do
+						if calc or checks >= 220 or solves >= 44 then break end
+						local direction = part.CFrame:PointToObjectSpace(spawnPos)
+						local faceX = math.abs(direction.X / math.max(part.Size.X, 0.01))
+							> math.abs(direction.Z / math.max(part.Size.Z, 0.01))
+						local face = (faceX and direction.X or direction.Z) >= 0 and 0.48 or -0.48
+						for _, offset in offsets do
+							local localPoint = faceX
+								and Vector3.new(part.Size.X * face, part.Size.Y * offset[2], part.Size.Z * offset[1])
+								or Vector3.new(part.Size.X * offset[1], part.Size.Y * offset[2], part.Size.Z * face)
+							if tryPoint(part.CFrame:PointToWorldSpace(localPoint)) then break end
+							if checks >= 220 or solves >= 44 then break end
+						end
+					end
+				end
+			end
+			-- No fully clear arc: still aim at the target rather than leave the shot unaimed.
+			if not calc and fallbackCalc then
+				calc, flightTime, impact = fallbackCalc, fallbackTime, fallbackImpact
+			end
+			if not calc or not flightTime then return end
 
-		return (calc - spawnPos).Unit * projSpeed
+			if targetinfo and targetinfo.Targets then
+				targetinfo.Targets[plr] = tick() + 1
+			end
+
+			-- Tell aimlib we shot at them, so it can measure our real delay and spread from the result
+			if usingAimlib then
+				pcall(prediction.trackShot, plr.RootPart)
+				pcall(function()
+					local push = meta.knockback
+					local dir = bedwars.KnockbackUtil.getDirection(plr.RootPart.Position, origin)
+					if dir.Magnitude > 0 and not (push and push.disabled) then
+						prediction.expectkb(plr.RootPart, workspace:GetServerTimeNow() + flightTime, bedwars.KnockbackUtil.calculateKnockbackVelocity(dir, 1, push), push)
+					end
+				end)
+			end
+
+			return (calc - spawnPos).Unit * projSpeed
+		end
+		for _, plr in getSilentCandidates() do
+			local result = solveFor(plr)
+			if result then return result end
+		end
 	end
 
 	SilentAim = vape.Categories.Combat:CreateModule({
@@ -3696,6 +3800,12 @@ run(function()
 		Default = 100,
 		Suffix = '%',
 		Tooltip = 'Ping lead. 100% = the aim library\'s own ping lead.\nRaise it if shots land behind them, lower it if they land in front.'
+	})
+
+	BuiltIn = SilentAim:CreateToggle({
+		Name = 'Built-in settings',
+		Default = true,
+		Tooltip = 'Uses tuned prediction, ping comp and max range so it aims the same for everyone.\nTurn off to use the Prediction, Ping and Range sliders instead.'
 	})
 
 	SAFOVCircle = SilentAim:CreateToggle({
@@ -7227,14 +7337,23 @@ run(function()
 					Strings[ent] = '<font color="rgb(85, 255, 85)">[</font><font color="rgb(255, 255, 255)">%s</font><font color="rgb(85, 255, 85)">]</font> '..Strings[ent]
 				end
 	
-				if Equipment.Enabled and store.inventories[ent.Player] then
+				if Equipment.Enabled and ent.Player then
+					-- Read worn gear straight off the character by slot (0 helmet, 1 chest, 2 boots).
+					-- The inventory list packs worn pieces together, so reading it by position
+					-- showed the wrong armor when someone wasn't wearing a full set.
+					local char = ent.Character
+					local function gear(name)
+						local v = char and (char:FindFirstChild('Public'..name) or char:FindFirstChild(name))
+						local item = v and v.Value
+						return {itemType = item and item.Name or ''}
+					end
 					local kit = ent.Player:GetAttribute('PlayingAsKits')
-					local inventory = store.inventories[ent.Player]
-					nametag.Hand.Image = bedwars.getIcon(inventory.hand or {itemType = ''}, true)
-					nametag.Helmet.Image = bedwars.getIcon(inventory.armor[4] or {itemType = ''}, true)
-					nametag.Chestplate.Image = bedwars.getIcon(inventory.armor[5] or {itemType = ''}, true)
-					nametag.Boots.Image = bedwars.getIcon(inventory.armor[6] or {itemType = ''}, true)
-					nametag.Kit.Image = kit and kit ~= 'none' and bedwars.BedwarsKitMeta[kit].renderImage or ''
+					local kitMeta = kit and kit ~= 'none' and bedwars.BedwarsKitMeta[kit]
+					nametag.Hand.Image = bedwars.getIcon(gear('HandInvItem'), true)
+					nametag.Helmet.Image = bedwars.getIcon(gear('ArmorInvItem_0'), true)
+					nametag.Chestplate.Image = bedwars.getIcon(gear('ArmorInvItem_1'), true)
+					nametag.Boots.Image = bedwars.getIcon(gear('ArmorInvItem_2'), true)
+					nametag.Kit.Image = kitMeta and kitMeta.renderImage or ''
 				end
 				
 				if Enchant.Enabled and nametag:FindFirstChild('EnchantIcon') then
@@ -7755,14 +7874,23 @@ run(function()
 					Strings[ent] = '<font color="rgb(85, 255, 85)">[</font><font color="rgb(255, 255, 255)">%s</font><font color="rgb(85, 255, 85)">]</font> '..Strings[ent]
 				end
 	
-				if Equipment.Enabled and store.inventories[ent.Player] then
+				if Equipment.Enabled and ent.Player then
+					-- Read worn gear straight off the character by slot (0 helmet, 1 chest, 2 boots).
+					-- The inventory list packs worn pieces together, so reading it by position
+					-- showed the wrong armor when someone wasn't wearing a full set.
+					local char = ent.Character
+					local function gear(name)
+						local v = char and (char:FindFirstChild('Public'..name) or char:FindFirstChild(name))
+						local item = v and v.Value
+						return {itemType = item and item.Name or ''}
+					end
 					local kit = ent.Player:GetAttribute('PlayingAsKits')
-					local inventory = store.inventories[ent.Player]
-					nametag.Hand.Image = bedwars.getIcon(inventory.hand or {itemType = ''}, true)
-					nametag.Helmet.Image = bedwars.getIcon(inventory.armor[4] or {itemType = ''}, true)
-					nametag.Chestplate.Image = bedwars.getIcon(inventory.armor[5] or {itemType = ''}, true)
-					nametag.Boots.Image = bedwars.getIcon(inventory.armor[6] or {itemType = ''}, true)
-					nametag.Kit.Image = kit and kit ~= 'none' and bedwars.BedwarsKitMeta[kit].renderImage or ''
+					local kitMeta = kit and kit ~= 'none' and bedwars.BedwarsKitMeta[kit]
+					nametag.Hand.Image = bedwars.getIcon(gear('HandInvItem'), true)
+					nametag.Helmet.Image = bedwars.getIcon(gear('ArmorInvItem_0'), true)
+					nametag.Chestplate.Image = bedwars.getIcon(gear('ArmorInvItem_1'), true)
+					nametag.Boots.Image = bedwars.getIcon(gear('ArmorInvItem_2'), true)
+					nametag.Kit.Image = kitMeta and kitMeta.renderImage or ''
 				end
 				
 				if Enchant.Enabled and nametag:FindFirstChild('EnchantIcon') then
@@ -25895,8 +26023,9 @@ run(function()
 					local shootPosition = (CFrame.new(sendPosition, rootPosition) * CFrame.new(Vector3.new(-(bowConst.RelX or 0), -(bowConst.RelY or 0), -(bowConst.RelZ or 0)))).Position
 					local speed = shot.meta.launchVelocity
 					local gravity = shot.meta.gravitationalAcceleration or 196.2
-					local targetVel = targetRoot.AssemblyLinearVelocity
-					local inAir = (ent.Humanoid and ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(targetVel.Y) > 0.01
+					-- Lead with the measured speed (works on players and NPCs), not the replicated one
+					local targetVel = getMeasuredVelocity(ent)
+					local inAir = (ent.Humanoid and ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(targetVel.Y) > 0.5
 					local aimPosition, _, travelTime = prediction.SolveTrajectory(shootPosition, speed, gravity, rootPosition, targetVel, workspace.Gravity, ent.HipHeight, ent.Jumping and 42.6 or nil, nil, inAir, targetRoot.Position, targetRoot, nil, true)
 					if not aimPosition or not travelTime then
 						fastReport('Could not aim '..shot.item.itemType..' at the target')
@@ -26008,7 +26137,7 @@ run(function()
 									local claimSelf, claimTarget, claimDir
 									-- Only change what we send when someone is moving, so standing still stays exactly the same
 									local selfVel = root.AssemblyLinearVelocity
-									local otherVel = v.RootPart.AssemblyLinearVelocity
+									local otherVel = getHitVelocity(v)
 									if Vector3.new(selfVel.X, 0, selfVel.Z).Magnitude > 2 or Vector3.new(otherVel.X, 0, otherVel.Z).Magnitude > 2 then
 										lastMoveAt = os.clock()
 									end
@@ -26021,7 +26150,7 @@ run(function()
 										local selfHigh = trailAt(nowClock - 0.11, selfpos)
 										local selfRef = trailAt(nowClock - 0.09, selfpos)
 										local seen = ((v.Character and v.Character.PrimaryPart) or v.RootPart).Position
-										local targetVel = v.RootPart.AssemblyLinearVelocity
+										local targetVel = otherVel
 										local reference = seen - lagOffset(targetVel, 0.12)
 										local serverDistance = math.max((seen - selfLow).Magnitude, (seen - selfHigh).Magnitude, (reference - selfLow).Magnitude, (reference - selfHigh).Magnitude)
 										if serverDistance > math.min(AttackRange.Value, reach + 3.2) then continue end
