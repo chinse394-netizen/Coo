@@ -2786,7 +2786,143 @@ run(function()
 		end
 	})
 end)
-	
+
+run(function()
+	local AutoDodge
+	local DodgeRange
+	local ReactTime
+	local HitRadius
+	local DodgeSpeed
+	local VoidDepth
+
+	local nextScan = 0
+	local dodgeDir = nil
+	local dodgeUntil = 0
+
+	AutoDodge = vape.Categories.Blatant:CreateModule({
+		Name = 'AutoDodge',
+		Function = function(callback)
+			if callback then
+				nextScan = 0
+				dodgeDir = nil
+				dodgeUntil = 0
+				AutoDodge:Clean(runService.RenderStepped:Connect(function()
+					if not entitylib.isAlive then
+						dodgeDir = nil
+						return
+					end
+					local root = entitylib.character.RootPart
+					if not root then return end
+					local myPos = root.Position
+					local now = os.clock()
+					-- Scan for incoming projectiles on a throttle so the full sweep never lags the game.
+					if now >= nextScan then
+						nextScan = now + 0.04
+						local bestTime
+						local bestDir
+						for _, obj in workspace:GetDescendants() do
+							if obj:IsA('BasePart') then
+								local vel = obj.AssemblyLinearVelocity
+								local speed = vel.Magnitude
+								-- Arrows and thrown projectiles move fast, which skips the static map parts.
+								if speed > 60 then
+									local rel = myPos - obj.Position
+									-- Only parts within range that are actually heading toward me.
+									if rel.Magnitude < DodgeRange.Value and vel:Dot(rel) > 0 then
+										local model = obj:FindFirstAncestorOfClass('Model')
+										local isChar = model and playersService:GetPlayerFromCharacter(model)
+										if not isChar then
+											-- Time of the projectile's closest approach to me.
+											local t = vel:Dot(rel) / (speed * speed)
+											if t > 0 and t < ReactTime.Value then
+												local closest = obj.Position + vel * t
+												if (closest - myPos).Magnitude < HitRadius.Value then
+													if not bestTime or t < bestTime then
+														bestTime = t
+														local flat = Vector3.new(vel.X, 0, vel.Z)
+														if flat.Magnitude < 0.1 then
+															flat = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+														end
+														flat = flat.Unit
+														-- Step sideways, perpendicular to the shot's path.
+														bestDir = Vector3.new(-flat.Z, 0, flat.X)
+													end
+												end
+											end
+										end
+									end
+								end
+							end
+						end
+						if bestDir then
+							-- Pick the side with ground under it so we never step into the void.
+							local function groundOk(dir)
+								local probe = myPos + dir * 6
+								rayCheck.FilterDescendantsInstances = {gameCamera, lplr.Character}
+								rayCheck.CollisionGroup = root.CollisionGroup
+								return workspace:Raycast(probe, Vector3.new(0, -VoidDepth.Value, 0), rayCheck) ~= nil
+							end
+							local dir = bestDir
+							if not groundOk(dir) then
+								dir = groundOk(-dir) and -dir or nil
+							end
+							if dir then
+								dodgeDir = dir
+								dodgeUntil = now + 0.15
+							end
+						end
+					end
+					-- Push sideways for a short burst, but bail if the ground ahead just vanished.
+					if dodgeDir and now < dodgeUntil then
+						local probe = myPos + dodgeDir * 4
+						rayCheck.FilterDescendantsInstances = {gameCamera, lplr.Character}
+						rayCheck.CollisionGroup = root.CollisionGroup
+						if workspace:Raycast(probe, Vector3.new(0, -VoidDepth.Value, 0), rayCheck) then
+							root.AssemblyLinearVelocity = (dodgeDir * DodgeSpeed.Value) + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+						else
+							dodgeDir = nil
+						end
+					end
+				end))
+			else
+				dodgeDir = nil
+			end
+		end,
+		Tooltip = 'auto sidesteps incoming arrows n projectiles\nchecks for ground first so it never dodges u into the void'
+	})
+	DodgeRange = AutoDodge:CreateSlider({
+		Name = 'Detect range',
+		Min = 20,
+		Max = 250,
+		Default = 140
+	})
+	ReactTime = AutoDodge:CreateSlider({
+		Name = 'React time',
+		Min = 0.1,
+		Max = 1,
+		Default = 0.5,
+		Decimal = 100
+	})
+	HitRadius = AutoDodge:CreateSlider({
+		Name = 'Hit radius',
+		Min = 2,
+		Max = 14,
+		Default = 6
+	})
+	DodgeSpeed = AutoDodge:CreateSlider({
+		Name = 'Dodge speed',
+		Min = 10,
+		Max = 90,
+		Default = 45
+	})
+	VoidDepth = AutoDodge:CreateSlider({
+		Name = 'Void check depth',
+		Min = 10,
+		Max = 120,
+		Default = 60
+	})
+end)
+
 run(function()
 	local FastBreak
 	local Time
