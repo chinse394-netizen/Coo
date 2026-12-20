@@ -3200,8 +3200,23 @@ run(function()
 		local pearl = projType == 'telepearl'
 		local rawVel = pearl and Vector3.zero or (plr.RootPart.AssemblyLinearVelocity or plr.RootPart.Velocity or Vector3.zero)
 		local _velKey = tostring(plr)
-		_saVelHistory[_velKey] = rawVel
-		_saVelStamp[_velKey] = tick()
+		-- Keep the last few velocity samples and average them. One raw frame spikes hard when
+		-- the target changes direction, which threw the lead off and made arrows miss wide.
+		local _now = tick()
+		local hist = _saVelHistory[_velKey]
+		if type(hist) ~= 'table' then
+			hist = {}
+			_saVelHistory[_velKey] = hist
+		end
+		table.insert(hist, {t = _now, v = rawVel})
+		while hist[1] and _now - hist[1].t > 0.22 do
+			table.remove(hist, 1)
+		end
+		local _sum = Vector3.zero
+		for _, sample in hist do
+			_sum += sample.v
+		end
+		local smoothVel = #hist > 0 and (_sum / #hist) or rawVel
 
 		local aimTarget = targetBodyPart.Position
 		if tostring(projType):find('fireball') then
@@ -3216,7 +3231,7 @@ run(function()
 		-- applied before the remote is called), so aim straight from it.
 		local spawnPos = origin
 		local airFlag = (plr.Humanoid and plr.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(rawVel.Y) > 0.01
-		local velUsed = (_saVelHistory[_velKey] or rawVel) * (PredictionScale.Value / 100)
+		local velUsed = smoothVel * (PredictionScale.Value / 100)
 		-- What we see of the target is already behind where the server has it, and the shot
 		-- also takes time to reach the server. Lead the target sideways by that amount.
 		local pingLead = 0
