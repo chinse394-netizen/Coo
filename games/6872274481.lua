@@ -3232,6 +3232,12 @@ run(function()
 		local spawnPos = origin
 		local airFlag = (plr.Humanoid and plr.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(rawVel.Y) > 0.01
 		local velUsed = smoothVel * (PredictionScale.Value / 100)
+		-- On the ground the target is not really gaining or losing height, so drop the vertical
+		-- lead. The small up-and-down noise in their velocity was nudging the aim off. Keep the
+		-- full lead while they are in the air, where they really do move up and down.
+		if not airFlag then
+			velUsed = Vector3.new(velUsed.X, 0, velUsed.Z)
+		end
 		-- What we see of the target is already behind where the server has it, and the shot
 		-- also takes time to reach the server. Lead the target sideways by that amount.
 		local pingLead = 0
