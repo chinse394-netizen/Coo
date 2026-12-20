@@ -2999,6 +2999,9 @@ run(function()
 	local lockedRandomPart
 	local _saVelHistory = {}
 	local _saVelStamp = {}
+	-- Per-frame measured speed of each nearby player (replicated velocity is unreliable)
+	local trackedVel = setmetatable({}, {__mode = 'k'})
+	local trackedPos = setmetatable({}, {__mode = 'k'})
 	local fovConn
 
 	local function getMousePosition()
@@ -3108,6 +3111,22 @@ run(function()
 		corner.Parent = fovDrawing
 		fovDrawing.Parent = vape.gui
 		fovConn = runService.RenderStepped:Connect(function()
+			-- Measure every nearby player's real speed each frame, so the aim has an accurate
+			-- recent speed whenever you fire, no matter how spaced out your shots are.
+			local nowT = tick()
+			for _, ent in entitylib.List do
+				if ent.Character and ent.RootPart then
+					local prev = trackedPos[ent.Character]
+					local pos = ent.RootPart.Position
+					local dt = prev and (nowT - prev.t) or 0
+					if prev and dt > 0 and dt < 0.3 then
+						local inst = (pos - prev.pos) / dt
+						local cur = trackedVel[ent.Character]
+						trackedVel[ent.Character] = cur and cur:Lerp(inst, 0.35) or inst
+					end
+					trackedPos[ent.Character] = {pos = pos, t = nowT}
+				end
+			end
 			if not fovDrawing or not FOV or not FOV.Value then return end
 			local shouldShow = SilentAim and SilentAim.Enabled and SAFOVCircle and SAFOVCircle.Enabled and isHoldingProjectile()
 			fovDrawing.Visible = shouldShow
@@ -3199,24 +3218,14 @@ run(function()
 
 		local pearl = projType == 'telepearl'
 		local _velKey = tostring(plr)
-		-- Other players' AssemblyLinearVelocity is network-replicated and often reads stale or
-		-- zero, so the aim did not lead them and shots landed behind. Measure their real speed
-		-- from how far the root actually moved since last frame instead.
-		local _velNow = tick()
+		-- Use the per-frame measured speed tracked in the render loop. Measuring only at shot
+		-- time was wrong when shots were spaced out, which is why it hit well in a spray but
+		-- missed on single shots. Fall back to the replicated velocity if we have none yet.
 		local rawVel
 		if pearl then
 			rawVel = Vector3.zero
 		else
-			local prevPos = _saVelStamp[_velKey]
-			local nowPos = plr.RootPart.Position
-			if type(prevPos) == 'table' and _velNow > prevPos.t then
-				local dt = _velNow - prevPos.t
-				if dt > 0 and dt < 0.5 then
-					rawVel = (nowPos - prevPos.pos) / dt
-				end
-			end
-			_saVelStamp[_velKey] = {pos = nowPos, t = _velNow}
-			rawVel = rawVel or plr.RootPart.AssemblyLinearVelocity or Vector3.zero
+			rawVel = (plr.Character and trackedVel[plr.Character]) or plr.RootPart.AssemblyLinearVelocity or Vector3.zero
 		end
 		-- Keep the last few velocity samples and average them. One raw frame spikes hard when
 		-- the target changes direction, which threw the lead off and made arrows miss wide.
