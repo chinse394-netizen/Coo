@@ -3322,8 +3322,9 @@ run(function()
 		local checks, solves = 0, 0
 		local fallbackCalc, fallbackTime, fallbackImpact
 		local function tryPoint(point)
-			-- Arc 1 is the flat shot. Arc 2 is the high lob that comes down over a block edge.
-			for arc = 1, usingAimlib and 1 or 2 do
+			-- Arc 1 is the flat shot, tried first. Arc 2 is the high lob, needed for long range
+			-- where a slow arrow can't reach flat (and for coming down over a block edge).
+			for arc = 1, 2 do
 				if checks >= 220 or solves >= 44 then return false end
 				checks += 1
 				solves += 1
