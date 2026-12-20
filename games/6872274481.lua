@@ -25311,6 +25311,7 @@ run(function()
 	local LagComp
 	local MoveFix
 	local ResendMiss
+	local Adetunde
 	local oldFpsCap
 	local AngleSlider
 	local MaxTargets
@@ -25907,6 +25908,19 @@ run(function()
 											base = math.max(lastHit, predLast)
 										end
 										local swordSpeed = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
+										-- The Adetunde frosty hammer swings at its own speed (set by its SPEED upgrade),
+										-- not the normal 0.3s sword cooldown, so time the hits to the hammer or about half
+										-- of them get rejected. Read the real speed and let the gap below scale to it.
+										if Adetunde.Enabled and sword.tool and sword.tool.Name == 'frosty_hammer' then
+											local lvl = tonumber(sword.tool:GetAttribute('speed')) or 0
+											local hammerSpeed = lvl == 1 and 0.32 or lvl == 2 and 0.28 or lvl == 3 and 0.25 or 0.35
+											-- The first swing of a combo has about a 1 second windup before the server takes it
+											local hitCount = lplr.Character and tonumber(lplr.Character:GetAttribute('HammerHitCount')) or 0
+											if hitCount == 0 then
+												hammerSpeed = 1
+											end
+											swordSpeed = hammerSpeed
+										end
 										local hitGap = (HitGap.Value / 1000) * (swordSpeed / 0.3)
 										-- Frame we want the hit stamped on (285 ms = 17 frames). Aim to arrive half a frame
 										-- before it, so the server handles it on exactly that frame and never a frame late.
@@ -26185,6 +26199,11 @@ run(function()
 		Default = 285,
 		Suffix = 'ms',
 		Tooltip = 'Time between hits for a 0.3s sword.\n284-299ms = every 17 server frames (fastest).\nPing and FPS are buffered for you.'
+	})
+	Adetunde = Killaura:CreateToggle({
+		Name = 'Adetunde',
+		Default = true,
+		Tooltip = 'Times hits to the frosty hammer\'s real speed (its SPEED upgrade), not a normal sword.\nStops the hammer from losing about half its hits.'
 	})
 	UncapFPS = Killaura:CreateToggle({
 		Name = 'Uncap FPS',
