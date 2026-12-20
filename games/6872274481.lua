@@ -3226,7 +3226,7 @@ run(function()
 		if _map then rayCheck.FilterDescendantsInstances = {_map} end
 		-- The server's projectile lifetime decides whether a long shot can still land. The
 		-- shorter client-side prediction lifetime (and a flat 120-stud cap) rejected far shots.
-		local lifetime = tonumber(meta.lifetimeSec) or tonumber(meta.predictionLifetimeSec) or 3
+		local lifetime = tonumber(meta.lifetimeSec) or tonumber(meta.predictionLifetimeSec) or 5
 		-- args[4] is already the spawn position the server simulates from (the bow offset is
 		-- applied before the remote is called), so aim straight from it.
 		local spawnPos = origin
@@ -3260,6 +3260,8 @@ run(function()
 		end
 		local headOnly = tostring(projType):lower():find('headhunter', 1, true) ~= nil
 			or (typeof(args[1]) == 'Instance' and args[1].Name:lower():find('headhunter', 1, true) ~= nil)
+			-- Head target mode should actually only aim at the head, not fall back to the body
+			or TargetPart.Value == 'Head'
 		local body = plr.Character
 		local preferred = targetBodyPart
 		if not preferred:IsA('BasePart') or not shotBodyParts[preferred.Name] then
@@ -3295,7 +3297,7 @@ run(function()
 		local function tryPoint(point)
 			-- Arc 1 is the flat shot. Arc 2 is the high lob that comes down over a block edge.
 			for arc = 1, usingAimlib and 1 or 2 do
-				if checks >= 140 or solves >= 24 then return false end
+				if checks >= 220 or solves >= 44 then return false end
 				checks += 1
 				solves += 1
 				local c, f, shotStart, i = aimAt(point, arc)
@@ -3326,9 +3328,9 @@ run(function()
 				 {-0.46, -0.23}, {-0.46, 0.23}, {0.46, -0.23}, {0.46, 0.23}}
 			}
 			for _, offsets in passes do
-				if calc or checks >= 140 or solves >= 24 then break end
+				if calc or checks >= 220 or solves >= 44 then break end
 				for _, part in parts do
-					if calc or checks >= 140 or solves >= 24 then break end
+					if calc or checks >= 220 or solves >= 44 then break end
 					local direction = part.CFrame:PointToObjectSpace(spawnPos)
 					local faceX = math.abs(direction.X / math.max(part.Size.X, 0.01))
 						> math.abs(direction.Z / math.max(part.Size.Z, 0.01))
@@ -3338,7 +3340,7 @@ run(function()
 							and Vector3.new(part.Size.X * face, part.Size.Y * offset[2], part.Size.Z * offset[1])
 							or Vector3.new(part.Size.X * offset[1], part.Size.Y * offset[2], part.Size.Z * face)
 						if tryPoint(part.CFrame:PointToWorldSpace(localPoint)) then break end
-						if checks >= 140 or solves >= 24 then break end
+						if checks >= 220 or solves >= 44 then break end
 					end
 				end
 			end
