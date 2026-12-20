@@ -8852,48 +8852,94 @@ run(function()
 		projectileRemote = bedwars.Client:Get(remotes.FireProjectile).instance
 	end)
 	
-	local function firePearl(pos, spot, item)
-		switchItem(item.tool)
+	-- The game uses 8-character shot ids, so match that.
+	local idChars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+	local function pearlId(len)
+		local out = table.create(len)
+		for i = 1, len do
+			local n = math.random(1, #idChars)
+			out[i] = idChars:sub(n, n)
+		end
+		return table.concat(out)
+	end
+
+	local function aimPearl(pos, spot, meta)
+		return prediction.SolveTrajectory(pos, meta.launchVelocity, meta.gravitationalAcceleration, spot, Vector3.zero, workspace.Gravity, 0, 0)
+	end
+
+	-- Returns true if the server accepted the throw.
+	local function firePearl(spot, item)
 		local meta = bedwars.ProjectileMeta.telepearl
-		local calc = prediction.SolveTrajectory(pos, meta.launchVelocity, meta.gravitationalAcceleration, spot, Vector3.zero, workspace.Gravity, 0, 0)
-	
+		if not meta or not entitylib.isAlive then return false end
+		if not aimPearl(entitylib.character.RootPart.Position, spot, meta) then return false end
+
+		-- Remember what we were holding so we can really go back to it afterwards.
+		local handValue = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+		local previous = handValue and handValue.Value
+		switchItem(item.tool, 0)
+
+		-- Hold the pearl for at least our ping. Throwing sooner means the server still sees
+		-- the old item in our hand and throws the pearl away.
+		local ping = 0.08
+		pcall(function()
+			ping = lplr:GetNetworkPing()
+		end)
+		task.wait(math.max(0.06, ping + 0.03))
+		if not entitylib.isAlive then return false end
+
+		-- We kept falling while holding, so aim again from where we are now.
+		local pos = entitylib.character.RootPart.Position
+		local calc = aimPearl(pos, spot, meta)
+		local accepted = false
 		if calc then
 			local dir = CFrame.lookAt(pos, calc).LookVector * meta.launchVelocity
-			bedwars.ProjectileController:createLocalProjectile(meta, 'telepearl', 'telepearl', pos, nil, dir, {drawDurationSeconds = 1})
-			projectileRemote:InvokeServer(item.tool, 'telepearl', 'telepearl', pos, pos, dir, httpService:GenerateGUID(true), {drawDurationSeconds = 1, shotId = httpService:GenerateGUID(false)}, workspace:GetServerTimeNow() - 0.045)
+			pcall(function()
+				bedwars.ProjectileController:createLocalProjectile(meta, 'telepearl', 'telepearl', pos, nil, dir, {drawDurationSeconds = 1})
+			end)
+			local ok, result = pcall(function()
+				return projectileRemote:InvokeServer(item.tool, 'telepearl', 'telepearl', pos, pos, dir, pearlId(8), {shotId = pearlId(8), drawDurationSec = 1}, workspace:GetServerTimeNow() - 0.045)
+			end)
+			accepted = ok and (result == true or (type(result) == 'table' and result.accepted == true))
 		end
-	
-		if store.hand then
-			switchItem(store.hand.tool)
+
+		if previous and previous ~= item.tool and previous.Parent then
+			switchItem(previous, 0)
 		end
+		return accepted
 	end
 	
 	AutoPearl = vape.Categories.Utility:CreateModule({
 		Name = 'AutoPearl',
 		Function = function(callback)
 			if callback then
-				local check
+				-- Tries this fall, and when the next try is allowed. A rejected throw gets
+				-- retried instead of giving up for the rest of the fall.
+				local tries, nextTry = 0, 0
 				repeat
 					if entitylib.isAlive then
 						local root = entitylib.character.RootPart
 						local pearl = getItem('telepearl')
 						rayCheck.FilterDescendantsInstances = {lplr.Character, gameCamera, AntiFallPart}
 						rayCheck.CollisionGroup = root.CollisionGroup
-	
-						if pearl and root.Velocity.Y < -100 and not workspace:Raycast(root.Position, Vector3.new(0, -200, 0), rayCheck) then
-							if not check then
-								check = true
+
+						-- Falling fast with nothing under us for 200 studs means we're going into the void.
+						if pearl and root.AssemblyLinearVelocity.Y < -70 and not workspace:Raycast(root.Position, Vector3.new(0, -200, 0), rayCheck) then
+							if tries < 3 and os.clock() >= nextTry then
 								local ground = getNearGround(20)
-	
 								if ground then
-									firePearl(root.Position, ground, pearl)
+									tries += 1
+									nextTry = os.clock() + 0.35
+									if firePearl(ground, pearl) then
+										-- Landed a throw; don't throw again this fall.
+										tries = 3
+									end
 								end
 							end
 						else
-							check = false
+							tries = 0
 						end
 					end
-					task.wait(0.1)
+					task.wait(0.05)
 				until not AutoPearl.Enabled
 			end
 		end,
