@@ -25608,6 +25608,9 @@ run(function()
 				local projReady = {}
 				local swapping = false
 				local swapStarted = 0
+				-- After a Fast hits swap back to the sword, the server only sees the sword about
+				-- one ping later. Sword hits sent before then ghost. Hold them until this time.
+				local fastSwordReadyAt = 0
 				local shotIndex = 0
 				local hitRay = RaycastParams.new()
 				hitRay.FilterType = Enum.RaycastFilterType.Exclude
@@ -25861,7 +25864,7 @@ run(function()
 									local holdingSword = (not handNow) or handNow.Value == sword.tool or (store.hand and store.hand.tool == sword.tool)
 									local targetAlive = v.Character and v.Character.Parent and entitylib.isVulnerable(v)
 									local serverNow = workspace:GetServerTimeNow()
-									if AttackRemote and actualRoot and holdingSword and targetAlive and not swapping and not isFuryPotionInUse() then
+									if AttackRemote and actualRoot and holdingSword and targetAlive and not swapping and os.clock() >= fastSwordReadyAt and not isFuryPotionInUse() then
 										local function sendHit()
 											return pcall(function()
 												local currentPosition = claimTarget or actualRoot.Position
@@ -26044,6 +26047,12 @@ run(function()
 																		})
 																	end
 																end)
+																-- Wait out our ping so the server has the sword before the next hit leaves
+																local pingWait = 0.05
+																pcall(function()
+																	pingWait = lplr:GetNetworkPing()
+																end)
+																fastSwordReadyAt = os.clock() + pingWait + 0.04
 																swapping = false
 															end)
 														end
