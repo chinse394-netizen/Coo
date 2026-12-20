@@ -26026,7 +26026,15 @@ run(function()
 																			slot = slot
 																		})
 																	end
-																	task.wait(swapTime)
+																	-- Hold at least one ping before firing, or the server has not registered the
+																	-- swap yet and still sees the sword, so it throws the projectile out (ghost shot)
+																	local holdFor = swapTime
+																	local pingNow = 0.05
+																	pcall(function()
+																		pingNow = lplr:GetNetworkPing()
+																	end)
+																	holdFor = math.max(swapTime, pingNow + 0.03)
+																	task.wait(holdFor)
 																	if entitylib.isAlive and v.RootPart and v.RootPart.Parent then
 																		fireShot(shot, v)
 																	end
