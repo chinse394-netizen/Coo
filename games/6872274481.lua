@@ -17616,7 +17616,64 @@ run(function()
     local AutoBuildUp
     local LimitItem
     
+    -- These used to come from other modules, where AutoBuildUp couldn't see them, so the
+    -- first call crashed its loop and it stopped working. It has its own copies now.
+    local facesOnly = {
+        Vector3.new(3, 0, 0),
+        Vector3.new(-3, 0, 0),
+        Vector3.new(0, 3, 0),
+        Vector3.new(0, -3, 0),
+        Vector3.new(0, 0, 3),
+        Vector3.new(0, 0, -3)
+    }
+
+    local function checkFaceAdjacent(pos)
+        for _, v in facesOnly do
+            if getPlacedBlock(pos + v) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function hasFaceBelowOrSide(pos)
+        if getPlacedBlock(pos - Vector3.new(0, 3, 0)) then
+            return true
+        end
+        for _, v in facesOnly do
+            if v.Y == 0 and getPlacedBlock(pos + v) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function nearCorner(poscheck, pos)
+        local startpos = poscheck - Vector3.new(3, 3, 3)
+        local endpos = poscheck + Vector3.new(3, 3, 3)
+        local check = poscheck + (pos - poscheck).Unit * 100
+        return Vector3.new(math.clamp(check.X, startpos.X, endpos.X), math.clamp(check.Y, startpos.Y, endpos.Y), math.clamp(check.Z, startpos.Z, endpos.Z))
+    end
+
+    local function blockProximity(pos)
+        local mag, returned = 60
+        local tab = getBlocksInPoints(bedwars.BlockController:getBlockPosition(pos - Vector3.new(21, 21, 21)), bedwars.BlockController:getBlockPosition(pos + Vector3.new(21, 21, 21)))
+        for _, v in tab do
+            local blockpos = nearCorner(v, pos)
+            local newmag = (pos - blockpos).Magnitude
+            if newmag < mag then
+                mag, returned = newmag, blockpos
+            end
+        end
+        table.clear(tab)
+        return returned
+    end
+
     local function getScaffoldBlock()
+        -- Limit to items needs a held block; with nothing in hand there's nothing to place.
+        if LimitItem.Enabled and not store.hand then
+            return nil
+        end
         return getScaffoldBlockForModule(LimitItem)
     end
 
@@ -17651,7 +17708,10 @@ run(function()
                         if wool then
                             local root = entitylib.character.RootPart
                             
-                            if inputService:IsKeyDown(Enum.KeyCode.Space) and (not inputService:GetFocusedTextBox()) then
+                            -- Holding jump on any input (space, mobile button, controller) counts.
+                            local hum = entitylib.character.Humanoid
+                            local jumping = inputService:IsKeyDown(Enum.KeyCode.Space) or (hum and hum.Jump)
+                            if jumping and (not inputService:GetFocusedTextBox()) then
                                 local currentpos = roundPos(root.Position - Vector3.new(0, entitylib.character.HipHeight + 1.5, 0))
                                 
                                 local block, blockpos = getPlacedBlock(currentpos)
@@ -25657,6 +25717,12 @@ run(function()
 	local UncapFPS
 	local FastHits
 	local FastSwapDelay
+	-- When on, the timing sliders are ignored and the best tested values are used, so the
+	-- aura runs the same for everyone. Range, angle, targets and sort still use your sliders.
+	local KABuiltIn
+	local function kaBuiltIn()
+		return KABuiltIn and KABuiltIn.Enabled
+	end
 	local FastRange
 	local FastDebug
 	local SilentFace
@@ -25844,7 +25910,7 @@ run(function()
 							end
 
 							if not started then
-								task.wait(1 / math.max(UpdateRate.Value, 1))
+								task.wait(1 / math.max(kaBuiltIn() and 120 or UpdateRate.Value, 1))
 							end
 						until (not Killaura.Enabled) or (not Animation.Enabled) or runId ~= myRun
 					end)
@@ -26277,7 +26343,7 @@ run(function()
 											end
 											swordSpeed = hammerSpeed
 										end
-										local hitGap = (HitGap.Value / 1000) * (swordSpeed / 0.3)
+										local hitGap = ((kaBuiltIn() and 285 or HitGap.Value) / 1000) * (swordSpeed / 0.3)
 										-- Frame we want the hit stamped on (285 ms = 17 frames). Aim to arrive half a frame
 										-- before it, so the server handles it on exactly that frame and never a frame late.
 										local gapTicks = math.max(math.floor(hitGap / tickLen + 0.001), 1)
@@ -26338,7 +26404,7 @@ run(function()
 											-- Fast hits: once both sword events for this hit are out, swap to a projectile, fire, swap back
 											if FastHits.Enabled and not secondAt and not swapping and delta.Magnitude <= FastRange.Value and swapsLastMinute() <= 270 then
 												local nextSend = arriveAt - ahead
-												local swapTime = FastSwapDelay.Value / 1000
+												local swapTime = (kaBuiltIn() and 77 or FastSwapDelay.Value) / 1000
 												if nextSend - workspace:GetServerTimeNow() > swapTime + 0.03 then
 													local shots = getFastShots()
 													if #shots == 0 then
@@ -26458,7 +26524,7 @@ run(function()
 						end
 					end
 
-					task.wait(1 / math.clamp(UpdateRate.Value * 4, 240, 1000))
+					task.wait(1 / math.clamp((kaBuiltIn() and 120 or UpdateRate.Value) * 4, 240, 1000))
 				until (not Killaura.Enabled) or runId ~= myRun
 				hbConn:Disconnect()
 				faceConn:Disconnect()
@@ -26569,6 +26635,11 @@ run(function()
 		Default = 285,
 		Suffix = 'ms',
 		Tooltip = 'Time between hits for a 0.3s sword.\n284-299ms = every 17 server frames (fastest).\nPing and FPS are buffered for you.'
+	})
+	KABuiltIn = Killaura:CreateToggle({
+		Name = 'Built-in settings',
+		Default = true,
+		Tooltip = 'Uses the best tested timing (285ms hits, 120hz updates, 77ms fast hits hold).\nYour range, angle, targets and sort are not changed.\nTurn off to use the timing sliders.'
 	})
 	Adetunde = Killaura:CreateToggle({
 		Name = 'Adetunde',
