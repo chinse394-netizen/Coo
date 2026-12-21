@@ -26405,7 +26405,14 @@ run(function()
 											if FastHits.Enabled and not secondAt and not swapping and delta.Magnitude <= FastRange.Value and swapsLastMinute() <= 270 then
 												local nextSend = arriveAt - ahead
 												local swapTime = (kaBuiltIn() and 77 or FastSwapDelay.Value) / 1000
-												if nextSend - workspace:GetServerTimeNow() > swapTime + 0.03 then
+												-- The real hold is at least our ping (see below), so only swap when that
+												-- whole hold fits before the next sword hit. Otherwise the swap delays it.
+												local pingFit = 0.05
+												pcall(function()
+													pingFit = lplr:GetNetworkPing()
+												end)
+												local realHold = math.max(swapTime, pingFit + 0.03)
+												if nextSend - workspace:GetServerTimeNow() > realHold + 0.03 then
 													local shots = getFastShots()
 													if #shots == 0 then
 														fastReport('No crossbow, bow, fireball, snowball or other projectile in your inventory')
@@ -26472,12 +26479,9 @@ run(function()
 																		})
 																	end
 																end)
-																-- Wait out our ping so the server has the sword before the next hit leaves
-																local pingWait = 0.05
-																pcall(function()
-																	pingWait = lplr:GetNetworkPing()
-																end)
-																fastSwordReadyAt = os.clock() + pingWait + 0.04
+																-- The sword equip goes out before the next hit on the same connection, so
+																-- the server has it in time. Waiting a ping here used to block the next
+																-- sword hit and cost hits, so the sword is free again right away.
 																swapping = false
 															end)
 														end
