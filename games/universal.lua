@@ -233,6 +233,11 @@ local prediction = loadstring(downloadFile('Coo/libraries/prediction.lua'), 'pre
 local aimOk, aimlib = pcall(function()
 	return loadstring(downloadFile('Coo/libraries/aimlib.lua'), 'aimlib')()
 end)
+-- Predictions v2 (catsix's prediction library), used by Bedwars ProjectileAimbot.
+-- If it fails to load, ProjectileAimbot falls back to aimlib, then prediction.
+local predV2Ok, predictionv2 = pcall(function()
+	return loadstring(downloadFile('Coo/libraries/predictionv2.lua'), 'predictionv2')()
+end)
 entitylib = loadstring(downloadFile('Coo/libraries/entity.lua'), 'entitylibrary')()
 local whitelist = {
 	alreadychecked = {},
@@ -253,6 +258,9 @@ vape.Libraries.whitelist = whitelist
 vape.Libraries.prediction = prediction
 if aimOk and type(aimlib) == 'table' then
 	vape.Libraries.aimlib = aimlib
+end
+if predV2Ok and type(predictionv2) == 'table' and predictionv2.SolveTrajectory then
+	vape.Libraries.predictionv2 = predictionv2
 end
 vape.Libraries.hash = hash
 vape.Libraries.auraanims = {
