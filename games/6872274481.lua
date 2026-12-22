@@ -6454,22 +6454,31 @@ run(function()
 			if not Targets.Players.Enabled and v.Player then continue end
 			if not Targets.NPCs.Enabled and v.NPC then continue end
 			if not v.Targetable or not v.RootPart or not v.Character then continue end
-			if (v.RootPart.Position - selfPos).Magnitude > Distance.Value then continue end
+			local worldDist = (v.RootPart.Position - selfPos).Magnitude
+			if worldDist > Distance.Value then continue end
 			local position, vis = gameCamera:WorldToViewportPoint(v.RootPart.Position)
 			if not vis then continue end
 			local mag = (mouse - Vector2.new(position.X, position.Y)).Magnitude
 			if mag > FOV.Value then continue end
 			if entitylib.isVulnerable(v) then
-				table.insert(list, {Entity = v, Magnitude = v.Target and -1 or mag})
+				table.insert(list, {Entity = v, Magnitude = v.Target and -1 or mag, World = v.Target and -1 or worldDist})
 			end
 		end
 		if #list > 1 then
-			local sorter = sortmethods[Sort.Value]
-			local ok = sorter and pcall(table.sort, list, sorter)
-			if not ok then
+			if Sort.Value == 'Distance' then
+				-- Closest to you in the world
 				table.sort(list, function(a, b)
-					return a.Magnitude < b.Magnitude
+					return a.World < b.World
 				end)
+			else
+				-- Cursor (and any fallback): closest to your crosshair on screen
+				local sorter = Sort.Value ~= 'Cursor' and sortmethods[Sort.Value]
+				local ok = sorter and pcall(table.sort, list, sorter)
+				if not ok then
+					table.sort(list, function(a, b)
+						return a.Magnitude < b.Magnitude
+					end)
+				end
 			end
 		end
 		return list
@@ -6715,7 +6724,8 @@ run(function()
 		Players = true,
 		Walls = true
 	})
-	local Methods = {'Distance', 'Damage'}
+	-- Cursor first, so it's the default: aims at whoever is closest to your crosshair
+	local Methods = {'Cursor', 'Distance', 'Damage'}
 	for name in sortmethods do
 		if not table.find(Methods, name) then
 			table.insert(Methods, name)
@@ -6724,7 +6734,8 @@ run(function()
 	Sort = ProjectileAimbot:CreateDropdown({
 		Name = 'Target mode',
 		List = Methods,
-		Default = 'Distance'
+		Default = 'Cursor',
+		Tooltip = 'Cursor: closest to your crosshair. Distance: closest to you.'
 	})
 	TargetPart = ProjectileAimbot:CreateDropdown({
 		Name = 'Part',
