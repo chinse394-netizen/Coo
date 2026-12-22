@@ -26136,7 +26136,6 @@ run(function()
 	local LagComp
 	local MoveFix
 	local ResendMiss
-	local Adetunde
 	local oldFpsCap
 	local AngleSlider
 	local MaxTargets
@@ -26737,15 +26736,16 @@ run(function()
 											base = math.max(lastHit, predLast)
 										end
 										local swordSpeed = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
-										-- The Adetunde frosty hammer swings at its own speed (set by its SPEED upgrade),
-										-- not the normal 0.3s sword cooldown, so time the hits to the hammer or about half
-										-- of them get rejected. Read the real speed and let the gap below scale to it.
-										if Adetunde.Enabled and sword.tool and sword.tool.Name == 'frosty_hammer' then
-											local lvl = tonumber(sword.tool:GetAttribute('speed')) or 0
+										-- The Adetunde frosty hammer swings at its own speed (0.35s, faster with its SPEED
+										-- upgrade), not the 0.3s sword cooldown. Always time it to that when holding it.
+										-- The game reads the upgrade and the hit counter off our player, not the hammer
+										-- or character; reading the wrong place saw no upgrades and a 0 counter, which
+										-- added the 1s first-swing wait to every hit.
+										if sword.tool and sword.tool.Name == 'frosty_hammer' then
+											local lvl = tonumber(lplr:GetAttribute('speed')) or 0
 											local hammerSpeed = lvl == 1 and 0.32 or lvl == 2 and 0.28 or lvl == 3 and 0.25 or 0.35
-											-- The first swing of a combo has about a 1 second windup before the server takes it
-											local hitCount = lplr.Character and tonumber(lplr.Character:GetAttribute('HammerHitCount')) or 0
-											if hitCount == 0 then
+											-- Same check as the game: only the first swing (counter exactly 0) winds up for 1s
+											if lplr:GetAttribute('HammerHitCount') == 0 then
 												hammerSpeed = 1
 											end
 											swordSpeed = hammerSpeed
@@ -27051,11 +27051,6 @@ run(function()
 		Name = 'Built-in settings',
 		Default = true,
 		Tooltip = 'Uses the best tested timing (285ms hits, 120hz updates, 77ms fast hits hold).\nYour range, angle, targets and sort are not changed.\nTurn off to use the timing sliders.'
-	})
-	Adetunde = Killaura:CreateToggle({
-		Name = 'Adetunde',
-		Default = true,
-		Tooltip = 'Times hits to the frosty hammer\'s real speed (its SPEED upgrade), not a normal sword.\nStops the hammer from losing about half its hits.'
 	})
 	UncapFPS = Killaura:CreateToggle({
 		Name = 'Uncap FPS',
