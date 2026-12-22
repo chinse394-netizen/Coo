@@ -1751,19 +1751,28 @@ for _, v in {'AntiRagdoll', 'TriggerBot', 'SilentAim', 'AutoRejoin', 'Rejoin', '
 	vape:Remove(v)
 end
 run(function()
-	-- LagSwitch: holds back our movement packets and freezes everyone else on our screen.
-	-- Only movement is held (remotes and pings keep going), so the server doesn't drop us.
+	-- LagSwitch: makes us lag spike over and over. Each spike holds everything we send
+	-- (movement and hits) and freezes everyone on our screen, then it all goes out at once.
+	-- The short gap between spikes lets the server hear from us, so it doesn't drop us.
 	local LagSwitch
+	local SpikeLength
+	local GapLength
 	local frozen = {}
+	local spiking = false
+	local runId = 0
 
 	local function setSending(on)
 		if not setfflag then
 			return false
 		end
-		return (pcall(setfflag, 'PhysicsSenderMaxBandwidthBps', on and '38760' or '0'))
+		return (pcall(function()
+			setfflag('PhysicsSenderMaxBandwidthBps', on and '38760' or '0')
+			setfflag('DataSenderRate', on and '60' or '-1')
+		end))
 	end
 
 	local function release()
+		spiking = false
 		setSending(true)
 		for root, data in frozen do
 			-- Put them where they really are now, so standing players don't stay stuck
@@ -1780,6 +1789,9 @@ run(function()
 	end
 
 	local function freezeAll()
+		if not spiking then
+			return
+		end
 		for _, ent in entitylib.List do
 			local root = ent.RootPart
 			if root and root.Parent and ent.Player ~= lplr then
@@ -1807,18 +1819,50 @@ run(function()
 	LagSwitch = vape.Categories.Utility:CreateModule({
 		Name = 'LagSwitch',
 		Function = function(callback)
+			runId += 1
 			if callback then
-				if not setSending(false) then
-					notif('LagSwitch', 'Your executor has no working setfflag, so others can still see you move', 6, 'alert')
+				local myRun = runId
+				local teleporting = false
+				if not setSending(true) then
+					notif('LagSwitch', 'Your executor has no working setfflag, so you will not really lag', 6, 'alert')
 				end
-				LagSwitch:Clean(lplr.OnTeleport:Connect(release))
+				LagSwitch:Clean(lplr.OnTeleport:Connect(function()
+					teleporting = true
+					release()
+				end))
 				LagSwitch:Clean(runService.PreSimulation:Connect(freezeAll))
 				LagSwitch:Clean(runService.RenderStepped:Connect(freezeAll))
+				while LagSwitch.Enabled and runId == myRun and not teleporting do
+					spiking = true
+					setSending(false)
+					task.wait(SpikeLength.Value)
+					-- Turned off (or on again) mid-spike: that toggle already cleaned up
+					if runId ~= myRun then
+						return
+					end
+					release()
+					task.wait(GapLength.Value)
+				end
 			else
 				release()
 			end
 		end,
-		Tooltip = 'Everyone freezes on your screen and you can still move.\nOthers see you standing still. Turn off to snap back to normal.'
+		Tooltip = 'Makes you lag spike. Your movement and hits are held, then sent all at once.\nTurn off to go back to normal instantly.'
+	})
+	SpikeLength = LagSwitch:CreateSlider({
+		Name = 'Spike length',
+		Min = 0.1,
+		Max = 2,
+		Default = 0.5,
+		Decimal = 100,
+		Tooltip = 'Seconds each lag spike lasts. Longer is more likely to disconnect you or pull you back.'
+	})
+	GapLength = LagSwitch:CreateSlider({
+		Name = 'Time between spikes',
+		Min = 0.1,
+		Max = 2,
+		Default = 0.2,
+		Decimal = 100
 	})
 end)
 run(function()
