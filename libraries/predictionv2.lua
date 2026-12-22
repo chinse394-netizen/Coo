@@ -1,5 +1,5 @@
 -- Predictions v2: catsix's prediction library, used by Bedwars ProjectileAimbot.
--- Only change from catsix: removed its first-line guard, which needs catsix's own
+-- Changes from catsix: ignores missing movement input (see UpdateInputs), and removed its first-line guard, which needs catsix's own
 -- loader (getgenv().used_init) and would make this return an empty table in Coo.
 local Prediction = {}
 local Epsilon: number = 1e-9
@@ -1242,6 +1242,18 @@ UpdateInputs = function(State, Humanoid: Humanoid?, Time: number, Velocity: Vect
     end
 
     Move = Move * HorizontalMask
+    -- Coo change: bots (and anyone whose MoveDirection we can't see) read as "no input" while
+    -- they are clearly moving. Trusting that predicted them standing still, so shots got no
+    -- lead at all. After 0.25s of that, drop the inputs and lead from real movement instead.
+    if Move.Magnitude < 0.1 and Velocity.Magnitude > 6 then
+        State.inputMismatch = State.inputMismatch or Time
+        if Time - State.inputMismatch > 0.25 then
+            State.inputs = nil
+            return
+        end
+    else
+        State.inputMismatch = nil
+    end
     local Inputs = State.inputs
     if not Inputs then
         Inputs = {}
