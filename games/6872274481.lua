@@ -6383,6 +6383,21 @@ run(function()
 		return true
 	end
 	local ObserveTick = setmetatable({}, {__mode = 'k'})
+	-- The server rewinds targets to the moment you shot, so leading by the whole ping
+	-- overshoots runners. Half the round trip covers how far behind our view of them is.
+	local LatencyRead = 0
+	local function UpdateLatency()
+		if not Prediction.setLatency or os.clock() - LatencyRead < 0.5 then
+			return
+		end
+		LatencyRead = os.clock()
+		local ok, ms = pcall(function()
+			return game:GetService('Stats').Network.ServerStatsItem['Data Ping']:GetValue()
+		end)
+		if ok and type(ms) == 'number' and ms > 0 then
+			Prediction.setLatency(math.clamp(ms / 2000, 0, 0.15))
+		end
+	end
 	local ArcCheck = RaycastParams.new()
 	ArcCheck.FilterType = Enum.RaycastFilterType.Exclude
 	-- Ground check for the target's fall, map blocks only (catsix's store.airRay)
@@ -6504,6 +6519,7 @@ run(function()
 				-- moving, 5 while still), and report our hits and knockback, so it learns.
 				if Prediction.Observe then
 					ProjectileAimbot:Clean(runService.Heartbeat:Connect(function()
+						UpdateLatency()
 						local LocalPosition = entitylib.isAlive and entitylib.character.RootPart.Position or nil
 						local Gravity, Now = workspace.Gravity, tick()
 						for _, v in entitylib.List do
@@ -6594,7 +6610,7 @@ run(function()
 						AirRay.FilterDescendantsInstances = {store.map}
 					end
 
-					local function GetLaunchValues(Ent)
+					local function GetLaunchValues(Ent, PartName)
 						local Balloons = Ent.Character:GetAttribute('InflatedBalloons')
 						local PlayerGravity = workspace.Gravity
 
@@ -6659,15 +6675,8 @@ run(function()
 							if Prediction.trackShot then
 								pcall(Prediction.trackShot, Ent.RootPart)
 							end
-							if Prediction.expectKnockback then
-								pcall(function()
-									local Push = ProjectileMeta.knockback
-									local Dir = bedwars.KnockbackUtil.getDirection(Ent.RootPart.Position, OffsetPosition)
-									if Dir.Magnitude > 0 and not (Push and Push.disabled) then
-										Prediction.expectKnockback(Ent.RootPart, workspace:GetServerTimeNow() + TravelTime, bedwars.KnockbackUtil.calculateKnockbackVelocity(Dir, 1, Push), Push)
-									end
-								end)
-							end
+							-- Knockback is only reported from real hits (EntityDamageEvent above). Expecting
+							-- it on every shot made one miss throw off the next shot too.
 						end
 
 						return {
@@ -6690,7 +6699,14 @@ run(function()
 							break
 						end
 						Attempts += 1
-						local Values = GetLaunchValues(Candidate)
+						local Values = GetLaunchValues(Candidate, PartName)
+						-- First choice blocked: try the head, then the body, before giving up on them
+						for _, Other in {'Head', 'RootPart'} do
+							if Values then break end
+							if Other ~= PartName then
+								Values = GetLaunchValues(Candidate, Other)
+							end
+						end
 						if Values then
 							if targetinfo and targetinfo.Targets then
 								targetinfo.Targets[Candidate] = tick() + 1
