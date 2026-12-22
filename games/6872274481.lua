@@ -16679,6 +16679,383 @@ run(function()
 end)
 
 run(function()
+	-- SkinChanger, ported from catsix. Client-side only: reskins the items you hold.
+	local ReplicatedStorage = replicatedStorage
+	local LocalPlayer = lplr
+	local VapeEvents = vapeEvents
+	-- Coo's bedwars table doesn't carry these, so load them straight from the game
+	local ItemSkinType, getItemSkinMeta, AudioManager = {}, function() return nil end, nil
+	pcall(function()
+		ItemSkinType = require(replicatedStorage.TS.games.bedwars['item-skin']['item-skin-types']).ItemSkinType or {}
+	end)
+	pcall(function()
+		getItemSkinMeta = require(replicatedStorage.TS.games.bedwars['item-skin']['item-skin-meta']).getItemSkinMeta or getItemSkinMeta
+	end)
+	pcall(function()
+		AudioManager = require(replicatedStorage['rbxts_include']['node_modules']['@easy-games']['game-core'].out).AudioManager
+	end)
+	local SkinChanger
+	local Options = {}
+	local Skins, Families, Groups, Order = {}, {}, {}, {}
+	local Names, Extras = {}, {}
+	local Sounds = {}
+	local Applied = setmetatable({}, {__mode = "k"})
+	local Originals = setmetatable({}, {__mode = "k"})
+	local Watching, LastHand, Queued
+	local Tiers: {[string]: boolean} = {leather = true, chainmail = true, wood = true, stone = true, gold = true, iron = true, diamond = true, emerald = true}
+	local KitPrefixes: {[string]: boolean} = {tactical = true, flower = true, falconer = true, life = true, feather = true}
+	local Fallback = {}
+	
+	for _, v: string in ItemSkinType do
+	    local Meta = getItemSkinMeta(v)
+	    local Item = Meta and Meta.itemType and bedwars.ItemMeta[Meta.itemType]
+	    if Item and not (Item.block and not Item.image) then
+	        local Label: string = `_{v}_`
+	        for Segment: string in Meta.itemType:gmatch("[^_]+") do
+	            Label = Label:gsub(`_{Segment}_`, "_")
+	        end
+	        Label = Label:gsub("^_+", ""):gsub("_+$", "")
+	        Label = (tostring(Label ~= "" and Label or v):gsub("_", " "):gsub("%a+", function(Word: string)
+	            return `{Word:sub(1, 1):upper()}{Word:sub(2)}`
+	        end))
+	
+	        Skins[Meta.itemType] = Skins[Meta.itemType] or {}
+	        Skins[Meta.itemType][Label] = v
+	    end
+	end
+	
+	for ItemType: string in Skins do
+	    local Family: string = ItemType:gsub("_%d+$", "")
+	    local Tier, Base = Family:match("^([^_]+)_(.+)$")
+	    Family = Tier and Tiers[Tier] and Base or Family
+	    local Kit, Rest = Family:match("^([^_]+)_(.+)$")
+	    Family = Kit and KitPrefixes[Kit] and Rest or Family
+	    Family = Family:gsub("_left$", "")
+	    Family = Family:gsub("_helmet$", "_armor"):gsub("_chestplate$", "_armor"):gsub("_leggings$", "_armor"):gsub("_boots$", "_armor")
+	    if not Groups[Family] then
+	        Groups[Family] = {}
+	        table.insert(Order, Family)
+	    end
+	    Families[ItemType] = Family
+	    table.insert(Groups[Family], ItemType)
+	end
+	
+	for Family: string, Members: {string} in Groups do
+	    table.sort(Members)
+	    Fallback[Family] = {}
+	    for _, ItemType: string in Members do
+	        for Label: string, Skin: string in Skins[ItemType] do
+	            Fallback[Family][Label] = Fallback[Family][Label] or Skin
+	        end
+	    end
+	
+	    Names[Family] = (tostring(#Members > 1 and Family or Members[1]):gsub("_", " "):gsub("%a+", function(Word: string)
+	        return `{Word:sub(1, 1):upper()}{Word:sub(2)}`
+	    end))
+	end
+	table.sort(Order, function(A: string, B: string)
+	    return Names[A] < Names[B]
+	end)
+	
+	for _, v: string in {"lobby_kaida_claw", "bear_claws", "summoner_claw_1", "summoner_claw_2", "summoner_claw_3", "summoner_claw_4"} do
+	    if ReplicatedStorage.Items:FindFirstChild(v) then
+	        local Label: string = (tostring((v:gsub("^lobby_", ""))):gsub("_", " "):gsub("%a+", function(Word: string)
+	            return `{Word:sub(1, 1):upper()}{Word:sub(2)}`
+	        end))
+	        Extras[Label] = v
+	    end
+	end
+	
+	local function SetToolSkin(Tool: Instance?, Skin: string?)
+	    if typeof(Tool) ~= "Instance" then return end
+	
+	    if Skin then
+	        if not Originals[Tool] then
+	            Originals[Tool] = {Value = Tool:GetAttribute("ItemSkin")}
+	        end
+	        if Tool:GetAttribute("ItemSkin") ~= Skin then
+	            Tool:SetAttribute("ItemSkin", Skin)
+	        end
+	    elseif Originals[Tool] then
+	        local Original = Originals[Tool]
+	        Originals[Tool] = nil
+	        Tool:SetAttribute("ItemSkin", Original.Value)
+	    end
+	end
+	
+	local function GetLabel(ItemType: string): string?
+	    local Family = SkinChanger.Enabled and Families[ItemType]
+	    local Option = Family and Options[Family]
+	    return Option and Option.Value or nil
+	end
+	
+	local function GetSkin(ItemType: string): string?
+	    local Label = GetLabel(ItemType)
+	    if not Label or Extras[Label] then return nil end
+	
+	    return Skins[ItemType][Label] or Fallback[Families[ItemType]][Label]
+	end
+	
+	local function GetModel(ItemType: string): string?
+	    local Label = GetLabel(ItemType)
+	    return Label and (Extras[Label] or GetSkin(ItemType)) or nil
+	end
+	
+	local function ApplyModel(Accessory: Instance)
+	    local Model: string? = GetModel(Accessory.Name)
+	    if not Model then return end
+	
+	    local Handle: Instance? = Accessory:FindFirstChild("Handle")
+	    local Template: Instance? = ReplicatedStorage.Items:FindFirstChild(Model)
+	    if not Handle or not Template or Applied[Accessory] then return end
+	
+	    local Grip: Instance? = Handle:FindFirstChild("RightGripAttachment")
+	    local TemplateGrip: Instance? = Template.Handle:FindFirstChild("RightGripAttachment")
+	    local Record = {
+	        Model = Model,
+	        Parts = {},
+	        Size = Handle.Size,
+	        Grip = Grip and Grip.CFrame or nil
+	    }
+	    Applied[Accessory] = Record
+	
+	    for _, v: Instance in Handle:GetChildren() do
+	        if v:IsA("BasePart") and v:GetAttribute("SkinHidden") == nil then
+	            v:SetAttribute("SkinHidden", v.Transparency)
+	            v.Transparency = 1
+	        end
+	    end
+	
+	    if Handle:IsA("MeshPart") and Template.Handle:IsA("MeshPart") then
+	        Handle:ApplyMesh(Template.Handle)
+	    end
+	    Handle.Size = Template.Handle.Size
+	    if Grip and TemplateGrip then
+	        Grip.CFrame = TemplateGrip.CFrame
+	    end
+	
+	    for _, v: Instance in Template.Handle:GetChildren() do
+	        if v:IsA("BasePart") then
+	            local Part: BasePart = v:Clone()
+	            Part.CanCollide = false
+	            Part.CanTouch = false
+	            Part.CanQuery = false
+	            Part.Massless = true
+	            Part.CFrame = Handle.CFrame * (Template.Handle.CFrame:Inverse() * v.CFrame)
+	            Part.Parent = Handle
+	
+	            local Weld: WeldConstraint = Instance.new("WeldConstraint")
+	            Weld.Part0 = Handle
+	            Weld.Part1 = Part
+	            Weld.Parent = Part
+	            table.insert(Record.Parts, Part)
+	        end
+	    end
+	end
+	
+	local function ApplySounds()
+	    for ItemType: string in Skins do
+	        local Meta = bedwars.ItemMeta[ItemType]
+	        if Meta and Meta.sword then
+	            local Skin = GetSkin(ItemType)
+	            local SkinMeta = Skin and getItemSkinMeta(Skin)
+	            local Sword = SkinMeta and SkinMeta.sword
+	            if Sword and (Sword.swingSounds or Sword.hitSounds) then
+	                if not Sounds[ItemType] then
+	                    Sounds[ItemType] = {swing = Meta.sword.swingSounds, hit = Meta.sword.hitSounds}
+	                end
+	                Meta.sword.swingSounds = Sword.swingSounds or Sounds[ItemType].swing
+	                Meta.sword.hitSounds = Sword.hitSounds or Sounds[ItemType].hit
+	            elseif Sounds[ItemType] then
+	                Meta.sword.swingSounds = Sounds[ItemType].swing
+	                Meta.sword.hitSounds = Sounds[ItemType].hit
+	                Sounds[ItemType] = nil
+	            end
+	        end
+	    end
+	end
+	
+	local function ApplySkins()
+	    local Inventory = store.inventory.inventory
+	    local HandSkin: string? = Inventory.hand and Inventory.hand.itemSkin
+	    local Changed: boolean = false
+	    for _, v: any in Inventory.items do
+	        local Skin = GetSkin(v.itemType)
+	        SetToolSkin(v.tool, Skin)
+	        if (v.itemSkin or "") ~= (Skin or "") then
+	            v.itemSkin = Skin
+	            Changed = true
+	        end
+	    end
+	    if Inventory.hand then
+	        local Skin = GetSkin(Inventory.hand.itemType)
+	        SetToolSkin(Inventory.hand.tool, Skin)
+	        if (Inventory.hand.itemSkin or "") ~= (Skin or "") then
+	            Inventory.hand.itemSkin = Skin or ""
+	            Changed = true
+	        end
+	    end
+	
+	    local Hand = Inventory.hand and Inventory.hand.itemType
+	    if not Changed and Hand == LastHand then return end
+	
+	    local HandChanged: boolean = Hand ~= LastHand or ((Inventory.hand and Inventory.hand.itemSkin) or "") ~= (HandSkin or "")
+	    LastHand = Hand
+	    if HandChanged then
+	        bedwars.InventoryViewmodelController:handleStore(bedwars.Store:getState())
+	    end
+	    if not LocalPlayer.Character then return end
+	
+	    for _, v: Instance in LocalPlayer.Character:GetChildren() do
+	        if not v:IsA("Accessory") then continue end
+	
+	        local Record = Applied[v]
+	        if Record then
+	            if Record.Model == GetModel(v.Name) then continue end
+	
+	            local Handle: Instance? = v:FindFirstChild("Handle")
+	            local Template: Instance? = ReplicatedStorage.Items:FindFirstChild(v.Name)
+	            for _, Part: BasePart in Record.Parts do
+	                Part:Destroy()
+	            end
+	
+	            for _, Child: Instance in Handle and Handle:GetChildren() or {} do
+	                local Transparency: number? = Child:GetAttribute("SkinHidden")
+	                if Transparency then
+	                    Child.Transparency = Transparency
+	                    Child:SetAttribute("SkinHidden", nil)
+	                end
+	            end
+	            Applied[v] = nil
+	
+	            if Handle then
+	                if Template and Handle:IsA("MeshPart") and Template.Handle:IsA("MeshPart") then
+	                    Handle:ApplyMesh(Template.Handle)
+	                end
+	                Handle.Size = Record.Size
+	
+	                local Grip: Instance? = Handle:FindFirstChild("RightGripAttachment")
+	                if Grip and Record.Grip then
+	                    Grip.CFrame = Record.Grip
+	                end
+	            end
+	        end
+	
+	        ApplyModel(v)
+	    end
+	end
+	
+	local function QueueSkins()
+	    if Queued then return end
+	
+	    Queued = true
+	    task.defer(function()
+	        Queued = false
+	        ApplySkins()
+	    end)
+	end
+	
+	SkinChanger = vape.Categories.Render:CreateModule({
+	    Name = "SkinChanger",
+	    Function = function(Callback: boolean)
+	        if Callback then
+	            SkinChanger:Clean(VapeEvents.InventoryChanged.Event:Connect(QueueSkins))
+	            SkinChanger:Clean(VapeEvents.InventoryAmountChanged.Event:Connect(QueueSkins))
+	            SkinChanger:Clean(VapeEvents.EntityDamageEvent.Event:Connect(function(DamageTable)
+	                if DamageTable.fromEntity ~= LocalPlayer.Character or DamageTable.damageType ~= 0 then return end
+	
+	                local Item = store.hand and store.hand.toolType == "sword" and store.hand or store.tools.sword
+	                local Tool = Item and Item.tool
+	                local Skin = Tool and Originals[Tool] and Tool:GetAttribute("ItemSkin")
+	                local Meta = Skin and getItemSkinMeta(Skin)
+	                local Hits = Meta and Meta.sword and Meta.sword.hitSounds
+	                if Hits and #Hits > 0 and AudioManager then
+	                    local Root = DamageTable.entityInstance and DamageTable.entityInstance.PrimaryPart
+	                    AudioManager:playAudio(Hits[math.random(1, #Hits)], {position = Root and Root.Position})
+	                end
+	            end))
+	            SkinChanger:Clean(LocalPlayer.CharacterAdded:Connect(function(Character: Model)
+	                LastHand = nil
+	                if Watching then
+	                    Watching:Disconnect()
+	                end
+	                Watching = Character.ChildAdded:Connect(function(Child: Instance)
+	                    if Child:IsA("Accessory") and Child:WaitForChild("Handle", 3) and SkinChanger.Enabled then
+	                        ApplyModel(Child)
+	                    end
+	                end)
+	
+	                task.spawn(function()
+	                    for _ = 1, 10 do
+	                        task.wait(0.4)
+	                        if not SkinChanger.Enabled then return end
+	                        ApplySkins()
+	                    end
+	                end)
+	            end))
+	
+	            if LocalPlayer.Character then
+	                if Watching then
+	                    Watching:Disconnect()
+	                end
+	                Watching = LocalPlayer.Character.ChildAdded:Connect(function(Child: Instance)
+	                    if Child:IsA("Accessory") and Child:WaitForChild("Handle", 3) and SkinChanger.Enabled then
+	                        ApplyModel(Child)
+	                    end
+	                end)
+	            end
+	        elseif Watching then
+	            Watching:Disconnect()
+	            Watching = nil
+	        end
+	        ApplySounds()
+	        ApplySkins()
+	    end,
+	    Tooltip = "Reskins the items and blocks you hold with their sounds, only you can see it. Killaura, ProjectileAura, AutoShoot and LongJump play the skin's launch sounds too"
+	})
+	
+	for _, Family: string in Order do
+	    local List, Seen = {}, {}
+	    for _, ItemType: string in Groups[Family] do
+	        for SkinName: string in Skins[ItemType] do
+	            if not Seen[SkinName] then
+	                Seen[SkinName] = true
+	                table.insert(List, SkinName)
+	            end
+	        end
+	    end
+	
+	    local Melee: boolean = false
+	    for _, ItemType: string in Groups[Family] do
+	        local Meta = bedwars.ItemMeta[ItemType]
+	        if Meta and Meta.sword then
+	            Melee = true
+	            break
+	        end
+	    end
+	
+	    if Melee then
+	        for SkinName: string in Extras do
+	            table.insert(List, SkinName)
+	        end
+	    end
+	
+	    table.sort(List)
+	    table.insert(List, 1, "None")
+	    Options[Family] = SkinChanger:CreateDropdown({
+	        Name = Names[Family],
+	        List = List,
+	        Function = function()
+	            if SkinChanger.Enabled then
+	                ApplySounds()
+	                ApplySkins()
+	            end
+	        end
+	    })
+	end
+end)
+
+run(function()
 	local KitSkins
 	local Players = playersService
 	local RunService = runService
