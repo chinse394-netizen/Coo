@@ -6373,6 +6373,16 @@ run(function()
 	local Blacklist
 	local MiloCheck
 	local Old, Hook
+	-- Predictions v2 (catsix's library). Plain prediction has no IsTrajectoryClear, so the
+	-- wall check errored on every shot and the aimbot silently fell back to normal aim.
+	local Prediction = vape.Libraries.predictionv2 or vape.Libraries.aimlib or prediction
+	local function TrajectoryClear(...)
+		if Prediction.IsTrajectoryClear then
+			return Prediction.IsTrajectoryClear(...)
+		end
+		return true
+	end
+	local ObserveTick = setmetatable({}, {__mode = 'k'})
 	local ArcCheck = RaycastParams.new()
 	ArcCheck.FilterType = Enum.RaycastFilterType.Exclude
 	-- Ground check for the target's fall, map blocks only (catsix's store.airRay)
@@ -6480,6 +6490,52 @@ run(function()
 				end
 
 				ProjectileAimbot:Clean(runService.RenderStepped:Connect(UpdateCircle))
+
+				-- Feed the library like catsix does: watch every target (30 times a second while
+				-- moving, 5 while still), and report our hits and knockback, so it learns.
+				if Prediction.Observe then
+					ProjectileAimbot:Clean(runService.Heartbeat:Connect(function()
+						local LocalPosition = entitylib.isAlive and entitylib.character.RootPart.Position or nil
+						local Gravity, Now = workspace.Gravity, tick()
+						for _, v in entitylib.List do
+							if v.Targetable and v.RootPart and v.Humanoid then
+								local Velocity = v.RootPart.AssemblyLinearVelocity
+								local Moving = Velocity.Magnitude > 1
+								if (Now - (ObserveTick[v] or 0)) >= (Moving and 1 / 30 or 0.2) then
+									ObserveTick[v] = Now
+									pcall(Prediction.Observe, v.RootPart, v.RootPart.Position, Velocity, v.Humanoid.FloorMaterial == Enum.Material.Air or math.abs(Velocity.Y) > 0.01, Gravity, Moving and LocalPosition or nil, v.HipHeight, v.Jumping and 42.6 or nil)
+								end
+							end
+						end
+					end))
+				end
+				ProjectileAimbot:Clean(vapeEvents.EntityDamageEvent.Event:Connect(function(DamageTable)
+					local Character = DamageTable.entityInstance
+					if typeof(Character) ~= 'Instance' then
+						return
+					end
+					local Root = Character:IsA('Model') and Character.PrimaryPart or Character:IsA('BasePart') and Character or nil
+					if not Root then
+						return
+					end
+					local Push = DamageTable.knockbackMultiplier
+					if Prediction.markKnockback and not (Push and Push.disabled) then
+						pcall(function()
+							local Impulse
+							if DamageTable.fromPosition then
+								local Dir = bedwars.KnockbackUtil.getDirection(Root.Position, DamageTable.fromPosition)
+								if Dir.Magnitude > 0 then
+									Impulse = bedwars.KnockbackUtil.calculateKnockbackVelocity(Dir, 1, Push)
+								end
+							end
+							Prediction.markKnockback(Character, Push, Impulse)
+						end)
+					end
+					local From = DamageTable.fromEntity
+					if Prediction.reportHit and (From == lplr.Character or From == lplr) then
+						pcall(Prediction.reportHit, Root)
+					end
+				end))
 				ProjectileAimbot:Clean(gameCamera:GetPropertyChangedSignal('ViewportSize'):Connect(function()
 					UpdateCircle()
 				end))
@@ -6551,11 +6607,11 @@ run(function()
 						local AimPart = GetTargetPart(Ent, PartName)
 						local Velocity = LaunchData.projectile == 'telepearl' and Vector3.zero or AimPart.AssemblyLinearVelocity
 						local Airborne = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(Ent.RootPart.AssemblyLinearVelocity.Y) > 0.01
-						local AimPosition, _, TravelTime = prediction.SolveTrajectory(OffsetPosition, ProjectileSpeed, Gravity, AimPart.Position, Velocity, PlayerGravity, Ent.HipHeight, Ent.Jumping and 42.6 or nil, AirRay, Airborne, Ent.RootPart.Position, Ent.RootPart, nil, true)
+						local AimPosition, _, TravelTime = Prediction.SolveTrajectory(OffsetPosition, ProjectileSpeed, Gravity, AimPart.Position, Velocity, PlayerGravity, Ent.HipHeight, Ent.Jumping and 42.6 or nil, AirRay, Airborne, Ent.RootPart.Position, Ent.RootPart, nil, true)
 						if AimPosition and TravelTime and (Horizontal.Value ~= 1 or Vertical.Value ~= 1) then
 							local Rise = (Velocity.Y * TravelTime) - (PlayerGravity * TravelTime * TravelTime * 0.5)
 							local Lead = Vector3.new(Velocity.X * TravelTime * (Horizontal.Value - 1), Rise * (Vertical.Value - 1), Velocity.Z * TravelTime * (Horizontal.Value - 1))
-							local AdjustedPosition, _, AdjustedTime = prediction.SolveTrajectory(OffsetPosition, ProjectileSpeed, Gravity, AimPart.Position + Lead, Velocity, PlayerGravity, Ent.HipHeight, Ent.Jumping and 42.6 or nil, AirRay, Airborne, Ent.RootPart.Position, Ent.RootPart, nil, true)
+							local AdjustedPosition, _, AdjustedTime = Prediction.SolveTrajectory(OffsetPosition, ProjectileSpeed, Gravity, AimPart.Position + Lead, Velocity, PlayerGravity, Ent.HipHeight, Ent.Jumping and 42.6 or nil, AirRay, Airborne, Ent.RootPart.Position, Ent.RootPart, nil, true)
 							if AdjustedPosition then
 								AimPosition, TravelTime = AdjustedPosition, AdjustedTime or TravelTime
 							end
@@ -6578,8 +6634,24 @@ run(function()
 								Filtered = true
 							end
 
-							if not prediction.IsTrajectoryClear(OffsetPosition, LaunchVelocity, Gravity, TravelTime, ArcCheck) then
+							if not TrajectoryClear(OffsetPosition, LaunchVelocity, Gravity, TravelTime, ArcCheck) then
 								return nil
+							end
+						end
+
+						-- Only real shots teach the library; WorldMeta is the aim preview, not a shot
+						if not WorldMeta then
+							if Prediction.trackShot then
+								pcall(Prediction.trackShot, Ent.RootPart)
+							end
+							if Prediction.expectKnockback then
+								pcall(function()
+									local Push = ProjectileMeta.knockback
+									local Dir = bedwars.KnockbackUtil.getDirection(Ent.RootPart.Position, OffsetPosition)
+									if Dir.Magnitude > 0 and not (Push and Push.disabled) then
+										Prediction.expectKnockback(Ent.RootPart, workspace:GetServerTimeNow() + TravelTime, bedwars.KnockbackUtil.calculateKnockbackVelocity(Dir, 1, Push), Push)
+									end
+								end)
 							end
 						end
 
