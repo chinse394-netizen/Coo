@@ -26438,6 +26438,29 @@ run(function()
 				hitRay.FilterType = Enum.RaycastFilterType.Exclude
 
 				-- Every projectile we can throw between sword hits (crossbow, bow, fireball, snowball, gloop...)
+				-- Take an item out with one server equip. Selecting the hotbar slot makes the game
+				-- equip it (SetInvItem) and show it in hand; calling switchItem as well sent the same
+				-- equip twice, so each fast hit used 4 of the server's ~300 equips a minute and the
+				-- bow stopped coming out after about 67 fast hits. Flushing the store runs the game's
+				-- equip right now; if the hand didn't change, fall back to switchItem.
+				local function equipShown(tool, slot)
+					if slot then
+						bedwars.Store:dispatch({
+							type = 'InventorySelectHotbarSlot',
+							slot = slot
+						})
+						pcall(function()
+							bedwars.Store:flush()
+						end)
+						local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+						if hand and hand.Value == tool then
+							table.insert(swapTimes, os.clock())
+							return
+						end
+					end
+					switchItem(tool, 0)
+				end
+
 				local function getFastShots()
 					local list = {}
 					for _, item in store.inventory.inventory.items do
@@ -26847,16 +26870,8 @@ run(function()
 																local ok, err = pcall(function()
 																	-- Really take the item out: select its hotbar slot so you see it in your hand,
 																	-- hold it for the hold time, fire, then go back to the sword the same way
-																	local slot = getHotbar(shot.tool)
-																	-- Swap on the server right away, and select the slot so you see it in your hand
-																	switchItem(shot.tool, 0)
-																	if slot then
-																		table.insert(swapTimes, os.clock())
-																		bedwars.Store:dispatch({
-																			type = 'InventorySelectHotbarSlot',
-																			slot = slot
-																		})
-																	end
+																	-- Swap on the server right away and show it in your hand (one equip)
+																	equipShown(shot.tool, getHotbar(shot.tool))
 																	-- Hold at least one ping before firing, or the server has not registered the
 																	-- swap yet and still sees the sword, so it throws the projectile out (ghost shot)
 																	local holdFor = swapTime
@@ -26876,15 +26891,7 @@ run(function()
 																pcall(function()
 																	-- Sword back right away (this is what lets the next sword hit go out on time),
 																	-- then select its slot so your hand shows the sword again
-																	local swordSlot = getHotbar(swordTool)
-																	switchItem(swordTool, 0)
-																	if swordSlot then
-																		table.insert(swapTimes, os.clock())
-																		bedwars.Store:dispatch({
-																			type = 'InventorySelectHotbarSlot',
-																			slot = swordSlot
-																		})
-																	end
+																	equipShown(swordTool, getHotbar(swordTool))
 																end)
 																-- The sword equip goes out before the next hit on the same connection, so
 																-- the server has it in time. Waiting a ping here used to block the next
