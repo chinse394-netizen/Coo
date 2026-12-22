@@ -26468,19 +26468,28 @@ run(function()
 						local src = itemMeta and itemMeta.projectileSource
 						-- Skip pearls, they would teleport you
 						if src and item.tool and not item.itemType:find('pearl') then
-							-- Ammo is the first matching item we carry, or the item itself if it needs no ammo
-							local ammo = item.itemType
+							-- Ammo is the first matching item we carry. Items with no ammo list (life bow,
+							-- snowballs, fireballs) send nil, exactly like the game does. Sending the item's
+							-- own name (e.g. 'life_bow') as ammo made the server throw the shot out (ghost).
+							local ammo = nil
+							local usable = true
 							if src.ammoItemTypes and #src.ammoItemTypes > 0 then
-								ammo = nil
+								usable = false
 								for _, other in store.inventory.inventory.items do
 									if table.find(src.ammoItemTypes, other.itemType) then
 										ammo = other.itemType
+										usable = true
 										break
 									end
 								end
 							end
-							if ammo then
-								local projType = type(src.projectileType) == 'function' and src.projectileType(ammo) or src.projectileType
+							if usable then
+								-- Same as the game: the projectile type comes from the ammo (nil when there is none)
+								local projType = src.projectileType
+								if type(projType) == 'function' then
+									local okType, result = pcall(projType, ammo)
+									projType = okType and result or nil
+								end
 								local projMeta = projType and bedwars.ProjectileMeta[projType]
 								if projMeta and type(projMeta.launchVelocity) == 'number' then
 									table.insert(list, {item = item, tool = item.tool, ammo = ammo, proj = projType, meta = projMeta, src = src})
