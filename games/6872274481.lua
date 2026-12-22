@@ -6499,11 +6499,12 @@ run(function()
 						local Gravity, Now = workspace.Gravity, tick()
 						for _, v in entitylib.List do
 							if v.Targetable and v.RootPart and v.Humanoid then
-								local Velocity = v.RootPart.AssemblyLinearVelocity
+								-- Same measured speed the aim uses, so v2 learns from real movement
+								local Velocity = getMeasuredVelocity(v)
 								local Moving = Velocity.Magnitude > 1
 								if (Now - (ObserveTick[v] or 0)) >= (Moving and 1 / 30 or 0.2) then
 									ObserveTick[v] = Now
-									pcall(Prediction.Observe, v.RootPart, v.RootPart.Position, Velocity, v.Humanoid.FloorMaterial == Enum.Material.Air or math.abs(Velocity.Y) > 0.01, Gravity, Moving and LocalPosition or nil, v.HipHeight, v.Jumping and 42.6 or nil)
+									pcall(Prediction.Observe, v.RootPart, v.RootPart.Position, Velocity, v.Humanoid.FloorMaterial == Enum.Material.Air or math.abs(Velocity.Y) > 0.5, Gravity, Moving and LocalPosition or nil, v.HipHeight, v.Jumping and 42.6 or nil)
 								end
 							end
 						end
@@ -6605,8 +6606,13 @@ run(function()
 						end
 
 						local AimPart = GetTargetPart(Ent, PartName)
-						local Velocity = LaunchData.projectile == 'telepearl' and Vector3.zero or AimPart.AssemblyLinearVelocity
-						local Airborne = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(Ent.RootPart.AssemblyLinearVelocity.Y) > 0.01
+						-- Lead with the target's measured speed. The replicated one is often zero or
+						-- stale for other players and always zero for NPCs moved by CFrame, and v2
+						-- only trusts the speed it's given when it matches what it sees, so a bad
+						-- value made it throw away the lead it should have used.
+						local Measured = getMeasuredVelocity(Ent)
+						local Velocity = LaunchData.projectile == 'telepearl' and Vector3.zero or Measured
+						local Airborne = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(Measured.Y) > 0.5
 						local AimPosition, _, TravelTime = Prediction.SolveTrajectory(OffsetPosition, ProjectileSpeed, Gravity, AimPart.Position, Velocity, PlayerGravity, Ent.HipHeight, Ent.Jumping and 42.6 or nil, AirRay, Airborne, Ent.RootPart.Position, Ent.RootPart, nil, true)
 						if AimPosition and TravelTime and (Horizontal.Value ~= 1 or Vertical.Value ~= 1) then
 							local Rise = (Velocity.Y * TravelTime) - (PlayerGravity * TravelTime * TravelTime * 0.5)
