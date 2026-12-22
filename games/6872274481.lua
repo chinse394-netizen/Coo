@@ -26781,7 +26781,10 @@ run(function()
 										-- add one while there is room; without a backup, wait 18 frames (the server always takes that).
 										-- This keeps hitting at full speed in short fights and never runs into the limit in long ones.
 										local lowRoom = sentLastMinute() >= 285
-										if lowRoom then
+										-- Out of room for backups: a standing target still takes every hit at 17 frames
+										-- without one, so only slow to 18 frames while they move. Before, every hit slowed
+										-- to 18 once a long fight used up the room, about 5% fewer hits from then on.
+										if lowRoom and moving then
 											gapTicks += 1
 										end
 										local stampAt = base + gapTicks * tickLen
