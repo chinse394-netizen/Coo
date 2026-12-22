@@ -1751,6 +1751,77 @@ for _, v in {'AntiRagdoll', 'TriggerBot', 'SilentAim', 'AutoRejoin', 'Rejoin', '
 	vape:Remove(v)
 end
 run(function()
+	-- LagSwitch: holds back our movement packets and freezes everyone else on our screen.
+	-- Only movement is held (remotes and pings keep going), so the server doesn't drop us.
+	local LagSwitch
+	local frozen = {}
+
+	local function setSending(on)
+		if not setfflag then
+			return false
+		end
+		return (pcall(setfflag, 'PhysicsSenderMaxBandwidthBps', on and '38760' or '0'))
+	end
+
+	local function release()
+		setSending(true)
+		for root, data in frozen do
+			-- Put them where they really are now, so standing players don't stay stuck
+			if root.Parent then
+				pcall(function()
+					root.CFrame = data.real
+				end)
+			end
+			for track, speed in data.tracks do
+				pcall(track.AdjustSpeed, track, speed)
+			end
+		end
+		table.clear(frozen)
+	end
+
+	local function freezeAll()
+		for _, ent in entitylib.List do
+			local root = ent.RootPart
+			if root and root.Parent and ent.Player ~= lplr then
+				local data = frozen[root]
+				if not data then
+					data = {hold = root.CFrame, real = root.CFrame, tracks = {}}
+					frozen[root] = data
+					local animator = ent.Humanoid and typeof(ent.Humanoid) == 'Instance' and ent.Humanoid:FindFirstChildOfClass('Animator')
+					if animator then
+						for _, track in animator:GetPlayingAnimationTracks() do
+							data.tracks[track] = track.Speed
+							track:AdjustSpeed(0)
+						end
+					end
+				elseif (root.Position - data.hold.Position).Magnitude > 0.05 then
+					-- A new position came in from the server: remember it, then hold them again
+					data.real = root.CFrame
+				end
+				root.CFrame = data.hold
+				root.AssemblyLinearVelocity = Vector3.zero
+			end
+		end
+	end
+
+	LagSwitch = vape.Categories.Utility:CreateModule({
+		Name = 'LagSwitch',
+		Function = function(callback)
+			if callback then
+				if not setSending(false) then
+					notif('LagSwitch', 'Your executor has no working setfflag, so others can still see you move', 6, 'alert')
+				end
+				LagSwitch:Clean(lplr.OnTeleport:Connect(release))
+				LagSwitch:Clean(runService.PreSimulation:Connect(freezeAll))
+				LagSwitch:Clean(runService.RenderStepped:Connect(freezeAll))
+			else
+				release()
+			end
+		end,
+		Tooltip = 'Everyone freezes on your screen and you can still move.\nOthers see you standing still. Turn off to snap back to normal.'
+	})
+end)
+run(function()
 	local AimAssist
 	local Targets
 	local Sort
