@@ -20224,6 +20224,7 @@ end)
 
 run(function()
 	local AutoTaliyah
+	local Smart
 	local Sell
 	local SellAt
 	local Buy
@@ -20237,6 +20238,7 @@ run(function()
 	local Fight
 	local Reserve
 	local Advice
+	local Timers
 	local label
 
 	local home
@@ -20244,6 +20246,17 @@ run(function()
 	local started
 	local history = {}
 	local planted = {}
+	-- Every egg of yours in the world, planted by hand or by us, and when it went down
+	local myEggs = {}
+	-- Real growth time. The server picks 50-60s once per match, so learn it from the first egg
+	local growTime = 60
+	local priceChangedAt
+	local priceGap
+	local plantFails = 0
+	local stillSince = 0
+	local soldCount = 0
+	local earned = {iron = 0, emerald = 0}
+	local lastNotif = {}
 	local harvested = setmetatable({}, {__mode = 'k'})
 	local ownedNests = {}
 	local retryNest = 0
@@ -20279,7 +20292,35 @@ run(function()
 		return currency == 'emerald' and price * 100 or price
 	end
 
+	-- Best rules from simulating the game's price formula: fill up on eggs, sell only near the top
+	local function sellAt()
+		return Smart.Enabled and 0.8 or SellAt.Value / 100
+	end
+
+	local function buyAt()
+		return Smart.Enabled and 0.6 or BuyAt.Value / 100
+	end
+
+	local function maxEggs()
+		return Smart.Enabled and 20 or MaxEggs.Value
+	end
+
+	local function tell(key, text)
+		if os.clock() - (lastNotif[key] or -100) > 25 then
+			lastNotif[key] = os.clock()
+			notif('AutoTaliyah', text, 6)
+		end
+	end
+
 	local function recordPrice()
+		if priceChangedAt then
+			-- Keep the shortest gap seen: a price that rolls the same number twice looks like a long gap
+			local gap = os.clock() - priceChangedAt
+			if gap > 2 then
+				priceGap = math.min(priceGap or gap, gap)
+			end
+		end
+		priceChangedAt = os.clock()
 		table.insert(history, getWorth())
 		if #history > 30 then
 			table.remove(history, 1)
@@ -20377,20 +20418,93 @@ run(function()
 		return home and (position - home).Magnitude <= 60
 	end
 
-	local function countPlanted()
-		local count = 0
-		for position in planted do
-			local block = getPlacedBlock(position)
-			if block and block.Name == 'chicken_egg_block' then
-				count += 1
-			elseif os.clock() - planted[position] > 1 then
-				planted[position] = nil
+	local function trackEgg(block)
+		if block.Name ~= 'chicken_egg_block' or myEggs[block] then return end
+		task.defer(function()
+			-- The owner can be set just after the block shows up
+			if block:GetAttribute('PlacedByUserId') == nil then
+				task.wait(0.3)
 			end
-		end
-		return count
+			if AutoTaliyah.Enabled and block.Parent and block:GetAttribute('PlacedByUserId') == lplr.UserId then
+				myEggs[block] = {Placed = os.clock()}
+				plantFails = 0
+			end
+		end)
 	end
 
-	-- Closest flat spot with a block under it and room above, never your own spot, a bed or another egg
+	local function removeEgg(block)
+		local egg = myEggs[block]
+		if egg then
+			if egg.Gui then
+				egg.Gui:Destroy()
+			end
+			myEggs[block] = nil
+		end
+	end
+
+	-- Returns how many are still growing and the seconds until the next one is done
+	local function countGrowing(ready)
+		local count, soonest = 0, nil
+		for block, egg in myEggs do
+			if not block.Parent then
+				removeEgg(block)
+				continue
+			end
+			if not table.find(ready, block) then
+				count += 1
+				if not egg.Old then
+					local left = math.max(growTime - (os.clock() - egg.Placed), 0)
+					soonest = math.min(soonest or left, left)
+				end
+			end
+		end
+		return count, soonest
+	end
+
+	local function updateTimers(ready)
+		for block, egg in myEggs do
+			if not Timers.Enabled then
+				if egg.Gui then
+					egg.Gui:Destroy()
+					egg.Gui = nil
+				end
+				continue
+			end
+			if not egg.Gui then
+				egg.Gui = Instance.new('BillboardGui')
+				egg.Gui.Size = UDim2.fromOffset(70, 22)
+				egg.Gui.StudsOffsetWorldSpace = Vector3.new(0, 2.5, 0)
+				egg.Gui.AlwaysOnTop = true
+				egg.Gui.Adornee = block
+				local text = Instance.new('TextLabel')
+				text.Name = 'Timer'
+				text.Size = UDim2.fromScale(1, 1)
+				text.BackgroundTransparency = 1
+				text.Font = Enum.Font.GothamBold
+				text.TextSize = 14
+				text.TextStrokeTransparency = 0.3
+				text.Parent = egg.Gui
+				egg.Gui.Parent = vape.gui
+			end
+			local done = table.find(ready, block)
+			egg.Gui.Timer.Text = done and 'READY' or egg.Old and '...' or math.ceil(math.max(growTime - (os.clock() - egg.Placed), 0))..'s'
+			egg.Gui.Timer.TextColor3 = done and Color3.fromRGB(90, 255, 120) or Color3.new(1, 1, 1)
+		end
+	end
+
+	-- An enemy next to your bed while you are away
+	local function isRaided(position)
+		if not home or (position - home).Magnitude < 50 then return false end
+		for _, v in entitylib.List do
+			if v.Player and v.Targetable and v.RootPart and (v.RootPart.Position - home).Magnitude < 35 then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Flat spot in reach, closest to your bed so eggs stay behind the defense. Never your own spot,
+	-- the blocks right around the bed, or another egg. In harvest range (10), so standing still does it all
 	local function findSpot()
 		local position = entitylib.character.RootPart.Position
 		local best, bestDistance
@@ -20400,11 +20514,12 @@ run(function()
 				for y = -2, 1 do
 					local spot = roundPos(position + Vector3.new(x * 3, y * 3, z * 3))
 					local distance = (spot - position).Magnitude
-					if distance > 14 or planted[spot] or (bestDistance and distance >= bestDistance) then continue end
+					local bedDistance = (spot - home).Magnitude
+					if distance > 9.5 or bedDistance < 7 or os.clock() - (planted[spot] or -100) < 5 or (bestDistance and bedDistance >= bestDistance) then continue end
 					local under = getPlacedBlock(spot - Vector3.new(0, 3, 0))
 					if not under or under.Name == 'bed' or under.Name == 'chicken_egg_block' then continue end
 					if getPlacedBlock(spot) or getPlacedBlock(spot + Vector3.new(0, 3, 0)) then continue end
-					best, bestDistance = spot, distance
+					best, bestDistance = spot, bedDistance
 				end
 			end
 		end
@@ -20413,15 +20528,22 @@ run(function()
 
 	local function plantEgg()
 		local spot = findSpot()
-		if spot then
-			planted[spot] = os.clock()
-			store.blockPlacer.blockType = 'chicken_egg_block'
-			task.spawn(function()
-				pcall(function()
-					store.blockPlacer:placeBlock(bedwars.BlockController:getBlockPosition(spot))
-				end)
-			end)
+		if not spot then return end
+		planted[spot] = os.clock()
+		plantFails += 1
+		-- Only take the egg out if planting without holding it isn't getting through
+		if plantFails > 4 then
+			local egg = getItem('chicken_egg')
+			if egg and egg.tool then
+				switchItem(egg.tool, 0.1)
+			end
 		end
+		store.blockPlacer.blockType = 'chicken_egg_block'
+		task.spawn(function()
+			pcall(function()
+				store.blockPlacer:placeBlock(bedwars.BlockController:getBlockPosition(spot))
+			end)
+		end)
 	end
 
 	local function getReady()
@@ -20466,6 +20588,9 @@ run(function()
 			end
 			return state.fighting < 4 and state.chickens > 0 and 'ENEMY CLOSE: fight next to your chickens' or 'ENEMY CLOSE: fight with your team'
 		end
+		if state.raided and not bedBroken then
+			return 'ENEMY AT YOUR BASE: go back, save the bed and eggs'
+		end
 		if bedBroken then
 			if state.chickens > 0 then
 				return 'BED GONE: go sell all '..state.chickens..' chickens, buy armor'
@@ -20475,7 +20600,7 @@ run(function()
 		if state.ready > 0 then
 			return state.ready..' EGGS READY: walk next to them at base'
 		end
-		if state.chickens > 0 and state.rating and state.rating >= SellAt.Value / 100 then
+		if state.chickens > 0 and state.rating and state.rating >= sellAt() then
 			return state.shop and 'PRICE HIGH: stay here, selling' or 'PRICE HIGH: run to the shop, sell '..state.chickens
 		end
 		if state.eggs > 0 then
@@ -20484,14 +20609,17 @@ run(function()
 		if state.elapsed < 60 then
 			return 'START: get iron, help cover the bed with wool'
 		end
-		if state.rating and state.rating <= BuyAt.Value / 100 and state.growing < MaxEggs.Value then
+		if state.rating and state.rating <= buyAt() and state.growing < maxEggs() then
 			return state.shop and 'EGGS CHEAP: stay here, buying' or 'EGGS CHEAP: go to the shop and buy'
 		end
 		if state.nest and getAmount(state.nest.currency) >= state.nest.price then
-			return 'Buy the '..state.nest.name..' at the shop'
+			return 'Buy the '..state.nest.name..' ('..state.nest.price..' '..state.nest.currency..') at the shop'
 		end
 		if state.chickens >= 6 then
 			return 'HOLD: put chickens in your personal chest so you do not lose them'
+		end
+		if state.soonest and state.soonest < 15 then
+			return 'Egg ready in '..math.ceil(state.soonest)..'s, head to base'
 		end
 		if state.elapsed < 300 then
 			return 'Guard base while eggs grow, teammates get diamonds and emeralds'
@@ -20506,6 +20634,8 @@ run(function()
 			if callback then
 				table.clear(history)
 				recordPrice()
+				-- Turned on partway through a price, so don't time this first one
+				priceChangedAt = nil
 				AutoTaliyah:Clean(workspace:GetAttributeChangedSignal('ChickenPrice'):Connect(recordPrice))
 				AutoTaliyah:Clean(vapeEvents.BedwarsBedBreak.Event:Connect(function(bedTable)
 					if bedTable.brokenBedTeam and tostring(bedTable.brokenBedTeam.id) == tostring(lplr:GetAttribute('Team')) then
@@ -20513,9 +20643,29 @@ run(function()
 					end
 				end))
 
+				for _, tag in {'block', 'HarvestableCrop'} do
+					AutoTaliyah:Clean(collectionService:GetInstanceAddedSignal(tag):Connect(function(block)
+						trackEgg(block)
+						-- Turned ready: remember how long it really took
+						local egg = tag == 'HarvestableCrop' and myEggs[block]
+						if egg and not egg.Old then
+							local took = os.clock() - egg.Placed
+							if took > 45 and took < 65 then
+								growTime = took
+							end
+						end
+					end))
+				end
+				for _, block in store.blocks do
+					if block.Name == 'chicken_egg_block' and block:GetAttribute('PlacedByUserId') == lplr.UserId then
+						-- Planted before we turned on, so its timer is unknown
+						myEggs[block] = {Placed = os.clock(), Old = true}
+					end
+				end
+
 				label = Instance.new('TextLabel')
-				label.Size = UDim2.fromOffset(330, 74)
-				label.Position = UDim2.new(0.5, -165, 0, 90)
+				label.Size = UDim2.fromOffset(350, 92)
+				label.Position = UDim2.new(0.5, -175, 0, 90)
 				label.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
 				label.BackgroundTransparency = 0.25
 				label.TextColor3 = Color3.new(1, 1, 1)
@@ -20547,7 +20697,9 @@ run(function()
 							local price, currency = getPrice()
 							local rating = getRating()
 							local eggs, chickens = getAmount('chicken_egg'), getAmount('chicken_deploy')
-							local growing, ready = countPlanted(), getReady()
+							local ready = getReady()
+							local growing, soonest = countGrowing(ready)
+							local raided = isRaided(position)
 							local fighting = countFighting()
 							local shopId = getShopId()
 							local nest = nextNest()
@@ -20556,6 +20708,20 @@ run(function()
 
 							-- KillauraV2's Fast hits throws chickens too; only let it when it's worth it
 							store.keepChickens = not (Fight.Enabled and enemy and fighting < 4 and (chickens > Reserve.Value or health < 0.4))
+
+							updateTimers(ready)
+							if humanoid.MoveDirection.Magnitude > 0.1 then
+								stillSince = os.clock()
+							end
+							if raided and growing + #ready > 0 then
+								tell('raid', 'Enemy at your base! Your eggs and bed are in danger')
+							end
+							if chickens > 0 and rating and rating >= sellAt() and not shopId then
+								tell('sell', 'Price is HIGH ('..price..' '..currency..'). Go sell '..chickens..' chickens')
+							end
+							if #ready > 0 and not isHome(position) then
+								tell('ready', #ready..' eggs are ready at base')
+							end
 
 							if Harvest.Enabled then
 								for _, v in ready do
@@ -20573,16 +20739,28 @@ run(function()
 								end
 							end
 
-							if Plant.Enabled and eggs > 0 and not enemy and not bedBroken and isHome(position) then
+							-- Waits until you stand still, so it doesn't drop eggs while you run around
+							if Plant.Enabled and eggs > 0 and not enemy and not bedBroken and isHome(position) and os.clock() - stillSince > 0.5 then
 								plantEgg()
 							end
 
 							if shopId then
-								local canSell = chickens > 0 and (bedBroken or rating and rating >= SellAt.Value / 100)
-								local wantEggs = not bedBroken and rating and rating <= BuyAt.Value / 100 and eggs + growing < MaxEggs.Value
+								local canSell = chickens > 0 and (bedBroken or rating and rating >= sellAt())
+								-- The Iron Nest barely helps by itself, so wait until the Diamond one is in reach
+								local nestReady = nest and (nest.item ~= 'iron_chicken_nest' or getAmount('emerald') >= 2 or os.clock() - started > 240)
+								-- The last two cost a lot; keep the same again for eggs or they leave you broke
+								if nest and nest.price >= 4 and nest.currency == 'emerald' and getAmount('emerald') < nest.price * 2 then
+									nestReady = false
+								end
+								local wantEggs = not bedBroken and rating and rating <= buyAt() and eggs + growing < maxEggs()
 								if Sell.Enabled and canSell then
-									purchase('chicken_shop_item', shopId)
-								elseif Nests.Enabled and nest and not bedBroken and os.clock() > retryNest and getAmount(nest.currency) - keepFor(nest.currency) >= nest.price then
+									purchase('chicken_shop_item', shopId, function(success)
+										if success then
+											soldCount += 1
+											earned[currency] = (earned[currency] or 0) + price
+										end
+									end)
+								elseif Nests.Enabled and nestReady and not bedBroken and os.clock() > retryNest and getAmount(nest.currency) - keepFor(nest.currency) >= nest.price then
 									purchase(nest.item, shopId, function(success)
 										if success then
 											ownedNests[nest.item] = true
@@ -20604,7 +20782,8 @@ run(function()
 
 							label.Visible = Advice.Enabled
 							if Advice.Enabled then
-								local verdict = not rating and 'learning prices' or rating >= SellAt.Value / 100 and 'HIGH' or rating <= BuyAt.Value / 100 and 'LOW' or 'okay'
+								local verdict = not rating and 'learning prices' or rating >= sellAt() and 'SELL' or rating <= buyAt() and 'BUY' or 'WAIT'
+								local nextPrice = priceGap and #history >= 3 and math.ceil(math.max(priceGap - (os.clock() - priceChangedAt), 0))
 								label.Text = getAdvice({
 									enemy = enemy,
 									health = health,
@@ -20612,13 +20791,15 @@ run(function()
 									chickens = chickens,
 									eggs = eggs,
 									growing = growing,
+									soonest = soonest,
+									raided = raided,
 									ready = #ready,
 									rating = rating,
 									shop = shopId,
 									home = isHome(position),
 									nest = nest,
 									elapsed = os.clock() - started
-								})..'\n1 chicken = '..price..' '..currency..' ('..verdict..')\nEggs '..eggs..'  Growing '..growing..'  Chickens '..chickens
+								})..'\n1 chicken = '..price..' '..currency..' ('..verdict..')'..(nextPrice and '  new price in ~'..nextPrice..'s' or '')..'\nEggs '..eggs..'  Growing '..growing..'  Ready '..#ready..'  Chickens '..chickens..'\nSold '..soldCount..' for '..earned.emerald..' emerald, '..earned.iron..' iron'
 							end
 						end)
 						if not ok and shared.VapeDeveloper then
@@ -20631,9 +20812,17 @@ run(function()
 					task.wait(0.2)
 				until not AutoTaliyah.Enabled
 			else
+				for block in myEggs do
+					removeEgg(block)
+				end
 				store.keepChickens = nil
 			end
 		end
+	})
+	Smart = AutoTaliyah:CreateToggle({
+		Name = 'Smart settings',
+		Default = true,
+		Tooltip = 'Uses the best tested prices (buy below 60%, sell above 80%, up to 20 eggs) and ignores those three sliders. Iron and emeralds to keep still use yours'
 	})
 	Sell = AutoTaliyah:CreateToggle({
 		Name = 'Auto sell',
@@ -20688,7 +20877,7 @@ run(function()
 	Plant = AutoTaliyah:CreateToggle({
 		Name = 'Auto plant',
 		Default = true,
-		Tooltip = 'Plants eggs around you while you are near your bed'
+		Tooltip = 'Stand still near your bed and it plants your eggs, as close to the bed as it can reach'
 	})
 	Harvest = AutoTaliyah:CreateToggle({
 		Name = 'Auto harvest',
@@ -20705,6 +20894,11 @@ run(function()
 		Max = 20,
 		Default = 3,
 		Tooltip = 'Never throws below this many, unless you are low on health'
+	})
+	Timers = AutoTaliyah:CreateToggle({
+		Name = 'Egg timers',
+		Default = true,
+		Tooltip = 'Shows how long each egg has left, through walls'
 	})
 	Advice = AutoTaliyah:CreateToggle({
 		Name = 'Tell me what to do',
