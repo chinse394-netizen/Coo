@@ -7055,9 +7055,7 @@ run(function()
 	local WallCheck
 	local AutoJump
 	local AlwaysJump
-	local TakeKnockback = {}
-	local KnockbackStart
-	local rayCheck = RaycastParams.new()
+	local rayCheck = cloneRaycast()
 	rayCheck.RespectCanCollide = true
 	
 	Speed = vape.Categories.Blatant:CreateModule({
@@ -7071,12 +7069,7 @@ run(function()
 	
 			if callback then
 				Speed:Clean(runService.PreSimulation:Connect(function(dt)
-					local knockback = bedwars.StatefulEntityKnockbackController
-					if not TakeKnockback.Enabled then
-						knockback.lastImpulseTime = math.huge
-					elseif knockback.lastImpulseTime == math.huge then
-						knockback.lastImpulseTime = 0
-					end
+					bedwars.StatefulEntityKnockbackController.lastImpulseTime = callback and math.huge or time()
 					if entitylib.isAlive then
 						if not (Fly and Fly.Enabled) and not (LongJump and LongJump.Enabled) then
 							bedwars.SprintController:setSpeed(Mode.Value == 'CFrame' and 20 or Value.Value)
@@ -7084,22 +7077,6 @@ run(function()
 								local state = entitylib.character.Humanoid:GetState()
 								if state == Enum.HumanoidStateType.Climbing then return end
 			
-								-- The game sets PlatformStand on every knockback. Leave the push alone until
-								-- you land (0.35s at most), or it gets overwritten on the next frame.
-								if TakeKnockback.Enabled and not AntiFallDirection then
-									local humanoid = entitylib.character.Humanoid
-									if humanoid.PlatformStand then
-										KnockbackStart = os.clock()
-									end
-									if KnockbackStart then
-										local elapsed = os.clock() - KnockbackStart
-										if elapsed < 0.1 or (elapsed < 0.35 and humanoid.FloorMaterial == Enum.Material.Air) then
-											return
-										end
-										KnockbackStart = nil
-									end
-								end
-
 								local root, velo = entitylib.character.RootPart, getSpeed()
 								local moveDirection = AntiFallDirection or entitylib.character.Humanoid.MoveDirection
 								local destination = (moveDirection * math.max(Value.Value - velo, 0) * dt)
@@ -7123,10 +7100,6 @@ run(function()
 					end
 				end))
 			else
-				KnockbackStart = nil
-				if bedwars.StatefulEntityKnockbackController.lastImpulseTime == math.huge then
-					bedwars.StatefulEntityKnockbackController.lastImpulseTime = 0
-				end
 				bedwars.SprintController:setSpeed(bedwars.SprintController:isSprinting() and 20 or 14)
 			end
 		end,
@@ -7152,11 +7125,6 @@ run(function()
 	WallCheck = Speed:CreateToggle({
 		Name = 'Wall Check',
 		Default = true
-	})
-	TakeKnockback = Speed:CreateToggle({
-		Name = 'Take Knockback',
-		Default = true,
-		Tooltip = 'Lets hits push you like normal while Speed is on'
 	})
 	AutoJump = Speed:CreateToggle({
 		Name = 'AutoJump',
