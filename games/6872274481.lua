@@ -6487,6 +6487,7 @@ run(function()
 	local Potions
 	local Blacklist
 	local MiloCheck
+	local BuiltIn = {}
 	local Old, Hook
 	-- Predictions v2 (catsix's library). Plain prediction has no IsTrajectoryClear, so the
 	-- wall check errored on every shot and the aimbot silently fell back to normal aim.
@@ -6496,6 +6497,10 @@ run(function()
 			return Prediction.IsTrajectoryClear(...)
 		end
 		return true
+	end
+	-- Built-in settings win over the saved ones: a half charged arrow is slow and misses
+	local function FullCharge()
+		return BuiltIn.Enabled or AutoCharge.Enabled
 	end
 	local ObserveTick = setmetatable({}, {__mode = 'k'})
 	-- The server rewinds targets to the moment you shot, so leading by the whole ping
@@ -6716,11 +6721,13 @@ run(function()
 					local PredictLifetime = (Overrides and Overrides.predictionLifetimeOverride) or ProjectileMeta.predictionLifetimeSec
 					local Lifetime = (WorldMeta and PredictLifetime or FullLifetime) or 3
 					local Gravity = (ProjectileMeta.gravitationalAcceleration or 196.2) * LaunchData.gravityMultiplier
-					local ProjectileSpeed = BaseSpeed * ((AutoCharge.Enabled or not Aim.Enabled) and 1 or LaunchData.velocityMultiplier)
+					local ProjectileSpeed = BaseSpeed * ((FullCharge() or not Aim.Enabled) and 1 or LaunchData.velocityMultiplier)
 					local OffsetPosition = LaunchPosition + (LaunchData.projectile == 'owl_projectile' and Vector3.zero or LaunchData.fromPositionOffset)
 					local Tool = store.hand and store.hand.tool
 					local PartName = TargetPart.Value == 'Dynamic' and (IsHeadshotProjectile(Tool and Tool.Name) and 'Head' or 'RootPart') or TargetPart.Value
 					local Filtered = false
+					local HorizontalScale = BuiltIn.Enabled and 1 or Horizontal.Value
+					local VerticalScale = BuiltIn.Enabled and 1 or Vertical.Value
 					if store.map then
 						AirRay.FilterDescendantsInstances = {store.map}
 					end
@@ -6754,9 +6761,9 @@ run(function()
 						local Velocity = LaunchData.projectile == 'telepearl' and Vector3.zero or Measured
 						local Airborne = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(Measured.Y) > 0.5
 						local AimPosition, _, TravelTime = Prediction.SolveTrajectory(OffsetPosition, ProjectileSpeed, Gravity, AimPart.Position, Velocity, PlayerGravity, Ent.HipHeight, Ent.Jumping and 42.6 or nil, AirRay, Airborne, Ent.RootPart.Position, Ent.RootPart, nil, true)
-						if AimPosition and TravelTime and (Horizontal.Value ~= 1 or Vertical.Value ~= 1) then
+						if AimPosition and TravelTime and (HorizontalScale ~= 1 or VerticalScale ~= 1) then
 							local Rise = (Velocity.Y * TravelTime) - (PlayerGravity * TravelTime * TravelTime * 0.5)
-							local Lead = Vector3.new(Velocity.X * TravelTime * (Horizontal.Value - 1), Rise * (Vertical.Value - 1), Velocity.Z * TravelTime * (Horizontal.Value - 1))
+							local Lead = Vector3.new(Velocity.X * TravelTime * (HorizontalScale - 1), Rise * (VerticalScale - 1), Velocity.Z * TravelTime * (HorizontalScale - 1))
 							local AdjustedPosition, _, AdjustedTime = Prediction.SolveTrajectory(OffsetPosition, ProjectileSpeed, Gravity, AimPart.Position + Lead, Velocity, PlayerGravity, Ent.HipHeight, Ent.Jumping and 42.6 or nil, AirRay, Airborne, Ent.RootPart.Position, Ent.RootPart, nil, true)
 							if AdjustedPosition then
 								AimPosition, TravelTime = AdjustedPosition, AdjustedTime or TravelTime
@@ -6768,7 +6775,8 @@ run(function()
 						end
 
 						local LaunchVelocity = (AimPosition - OffsetPosition).Unit * ProjectileSpeed
-						if Targets.Walls.Enabled and TravelTime then
+						local Blocked = false
+						if Targets.Walls.Enabled or BuiltIn.Enabled then
 							if not Filtered then
 								local IgnoreList = {gameCamera, lplr.Character}
 								for _, v in entitylib.List do
@@ -6781,17 +6789,11 @@ run(function()
 							end
 
 							if not TrajectoryClear(OffsetPosition, LaunchVelocity, Gravity, TravelTime, ArcCheck) then
-								return nil
+								if Targets.Walls.Enabled then
+									return nil
+								end
+								Blocked = true
 							end
-						end
-
-						-- Only real shots teach the library; WorldMeta is the aim preview, not a shot
-						if not WorldMeta then
-							if Prediction.trackShot then
-								pcall(Prediction.trackShot, Ent.RootPart)
-							end
-							-- Knockback is only reported from real hits (EntityDamageEvent above). Expecting
-							-- it on every shot made one miss throw off the next shot too.
 						end
 
 						return {
@@ -6799,12 +6801,24 @@ run(function()
 							positionFrom = OffsetPosition,
 							deltaT = Lifetime,
 							gravitationalAcceleration = Gravity,
-							drawDurationSeconds = AutoCharge.Enabled and 5 or LaunchData.drawDurationSeconds
-						}
+							drawDurationSeconds = FullCharge() and 5 or LaunchData.drawDurationSeconds
+						}, Blocked
+					end
+
+					local function Use(Candidate, Values)
+						-- Only real shots teach the library; WorldMeta is the aim preview, not a shot
+						if not WorldMeta and Prediction.trackShot then
+							pcall(Prediction.trackShot, Candidate.RootPart)
+						end
+						if targetinfo and targetinfo.Targets then
+							targetinfo.Targets[Candidate] = tick() + 1
+						end
+						return Values
 					end
 
 					-- Same limits as catsix: at most 10 targets, and stop after 1.5ms once one was tried
 					local Attempts, Started = 0, os.clock()
+					local BlockedTarget, BlockedValues
 					for _, entry in GetCandidates() do
 						local Candidate = entry.Entity
 						if MiloCheck.Enabled and IsDisguised(Candidate) then
@@ -6814,20 +6828,24 @@ run(function()
 							break
 						end
 						Attempts += 1
-						local Values = GetLaunchValues(Candidate, PartName)
-						-- First choice blocked: try the head, then the body, before giving up on them
-						for _, Other in {'Head', 'RootPart'} do
-							if Values then break end
-							if Other ~= PartName then
-								Values = GetLaunchValues(Candidate, Other)
+						-- First choice blocked: try the head, then the body, before moving on
+						local Tried = {}
+						for _, Name in {PartName, 'Head', 'RootPart'} do
+							if Tried[Name] then continue end
+							Tried[Name] = true
+							local Values, Blocked = GetLaunchValues(Candidate, Name)
+							if Values and not Blocked then
+								return Use(Candidate, Values)
+							end
+							if Values and not BlockedValues then
+								BlockedTarget, BlockedValues = Candidate, Values
 							end
 						end
-						if Values then
-							if targetinfo and targetinfo.Targets then
-								targetinfo.Targets[Candidate] = tick() + 1
-							end
-							return Values
-						end
+					end
+
+					-- Nobody has a clear path, so aim at the best target anyway
+					if BlockedValues then
+						return Use(BlockedTarget, BlockedValues)
 					end
 				end
 
@@ -6851,6 +6869,11 @@ run(function()
 		Tooltip = 'Silently adjusts your aim towards the enemy'
 	})
 
+	BuiltIn = ProjectileAimbot:CreateToggle({
+		Name = 'Built-in settings',
+		Default = true,
+		Tooltip = 'Always shoots at full charge, uses normal prediction and picks targets you can really hit first. Turn off to use your own Auto Charge and prediction settings.'
+	})
 	Targets = ProjectileAimbot:CreateTargets({
 		Players = true,
 		Walls = true
