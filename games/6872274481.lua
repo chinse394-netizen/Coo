@@ -21416,12 +21416,17 @@ end)
 
 run(function()
 	local TeslaPatch
+	local Cover
+	local CoverLayers
 	local Mine
 	local Range
 	local Layers
 	local Delay
 	local Blacklist
 	local holes = {}
+	-- Blocks you or a teammate took out on purpose, left alone for a bit
+	local opened = {}
+	local mustHold = false
 
 	-- Every coil stores who placed it, so enemy coils are never counted
 	local function isTeamCoil(coil)
@@ -21444,12 +21449,35 @@ run(function()
 				if side == 0 and height == 0 then
 					return false
 				end
-				if math.max(side, height) <= Layers.Value then
+				if math.max(side, height) <= math.max(Layers.Value, Cover.Enabled and CoverLayers.Value or 0) then
 					return true
 				end
 			end
 		end
 		return false
+	end
+
+	-- Queues every open spot around both halves of the coil: all 4 sides, the top and underneath.
+	-- 1 layer closes it off fully (9 blocks on flat ground), each extra layer wraps around that
+	local function queueCover(origin)
+		local size = CoverLayers.Value
+		for _, coil in collectionService:GetTagged('tesla-trap') do
+			if (coil.Position - origin).Magnitude > Range.Value + 12 or not isTeamCoil(coil) then continue end
+			local base = bedwars.BlockController:getBlockPosition(coil.Position)
+			for x = -size, size do
+				for y = -1, size + 1 do
+					for z = -size, size do
+						local away = math.abs(x) + math.abs(z) + math.max(-y, y - 1, 0)
+						if away == 0 or away > size then continue end
+						-- Only straight below the coil, so it doesn't dig out a floor under the walls
+						if y < 0 and (x ~= 0 or z ~= 0) then continue end
+						local cell = base + Vector3.new(x, y, z)
+						if holes[cell] or os.clock() - (opened[cell] or -100) < 15 or getPlacedBlock(cell * 3) then continue end
+						holes[cell] = {Broken = os.clock(), Tried = 0, Fails = 0, Cover = true}
+					end
+				end
+			end
+		end
 	end
 
 	-- Strongest plain block you have. Only plain building blocks have greedyMesh; wall builders,
@@ -21476,20 +21504,29 @@ run(function()
 
 	TeslaPatch = vape.Categories.World:CreateModule({
 		Name = 'TeslaPatch',
-		Tooltip = "Puts blocks back around your team's Tesla Coils when enemies break them",
+		Tooltip = "Covers your team's Tesla Coils in blocks and puts them back when enemies break them",
 		Function = function(callback)
 			if callback then
 				TeslaPatch:Clean(vapeEvents.BreakBlockEvent.Event:Connect(function(data)
 					local cell = data.blockRef.blockPosition
 					local player = data.player
 					-- You and teammates break blocks on purpose; anything else (enemies, TNT) gets patched
-					if typeof(player) == 'Instance' and (player == lplr or player:GetAttribute('Team') == lplr:GetAttribute('Team')) then return end
+					if typeof(player) == 'Instance' and (player == lplr or player:GetAttribute('Team') == lplr:GetAttribute('Team')) then
+						opened[cell] = os.clock()
+						holes[cell] = nil
+						return
+					end
 					if isNearTeamCoil(cell) then
 						holes[cell] = {Broken = os.clock(), Tried = 0, Fails = 0}
 					end
 				end))
 
+				local nextCover = 0
 				repeat
+					if entitylib.isAlive and Cover.Enabled and os.clock() > nextCover then
+						nextCover = os.clock() + 0.25
+						queueCover(entitylib.character.RootPart.Position)
+					end
 					if entitylib.isAlive and next(holes) then
 						local origin = entitylib.character.RootPart.Position
 						local closest, closestDistance
@@ -21499,12 +21536,15 @@ run(function()
 								holes[cell] = nil
 							elseif getPlacedBlock(position) then
 								-- Give a fresh break a moment to clear before calling it filled
-								if os.clock() - hole.Broken > 0.5 then
+								if hole.Cover or os.clock() - hole.Broken > 0.5 then
+									if hole.Fails > 2 then
+										mustHold = true
+									end
 									holes[cell] = nil
 								end
 							else
 								local distance = (position - origin).Magnitude
-								if distance <= Range.Value and os.clock() - hole.Broken >= Delay.Value / 1000 and os.clock() - hole.Tried > 0.4 and not isInsideMe(position) then
+								if distance <= Range.Value and (hole.Cover or os.clock() - hole.Broken >= Delay.Value / 1000) and os.clock() - hole.Tried > 0.4 and not isInsideMe(position) then
 									if not closestDistance or distance < closestDistance then
 										closest, closestDistance = cell, distance
 									end
@@ -21519,7 +21559,7 @@ run(function()
 							hole.Fails += 1
 							-- Only take the block out if placing without holding it isn't getting through
 							local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
-							local old = hole.Fails > 2 and hand and hand.Value
+							local old = (mustHold or hole.Fails > 2) and hand and hand.Value
 							if old and item.tool and old ~= item.tool then
 								switchItem(item.tool, 0.1)
 							else
@@ -21538,8 +21578,21 @@ run(function()
 				until not TeslaPatch.Enabled
 			else
 				table.clear(holes)
+				table.clear(opened)
 			end
 		end
+	})
+	Cover = TeslaPatch:CreateToggle({
+		Name = 'Cover coil',
+		Default = true,
+		Tooltip = 'Builds blocks around the whole coil. Off only replaces blocks enemies break'
+	})
+	CoverLayers = TeslaPatch:CreateSlider({
+		Name = 'Cover layers',
+		Min = 1,
+		Max = 3,
+		Default = 1,
+		Tooltip = '1 fully closes the coil with 9 blocks. More layers need a lot more blocks'
 	})
 	Mine = TeslaPatch:CreateToggle({
 		Name = 'My coils too',
