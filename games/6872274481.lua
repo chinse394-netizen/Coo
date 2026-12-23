@@ -26370,7 +26370,8 @@ run(function()
 		end
 
 		if LegitAura.Enabled then
-			if (tick() - bedwars.SwordController.lastSwing) > 0.2 then return false end
+			-- 0.2s closed the gate between normal clicks (under 5 a second) and skipped hits
+			if (tick() - bedwars.SwordController.lastSwing) > 0.4 then return false end
 		end
 
 		return sword, meta
