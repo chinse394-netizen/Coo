@@ -29211,7 +29211,9 @@ run(function()
 						local flat = Vector3.new(root.Position.X - targetPos.X, 0, root.Position.Z - targetPos.Z)
 						local away = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(0, 0, 1)
 						local claimSelf = targetPos + away * Distance.Value
-						local dir = (targetPos - claimSelf).Unit
+						-- At 0 claimed distance (our position = theirs) there is no direction between the
+						-- two, and .Unit of that is NaN, so look the way we would be facing them instead
+						local dir = Distance.Value > 0 and (targetPos - claimSelf).Unit or -away
 						if Swap.Enabled then
 							local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
 							if hand and hand.Value ~= sword.tool then
@@ -29225,7 +29227,7 @@ run(function()
 						local backTo
 						if Teleport.Enabled and bestDist > 14 then
 							backTo = root.CFrame
-							root.CFrame = CFrame.lookAt(claimSelf, Vector3.new(targetPos.X, claimSelf.Y, targetPos.Z))
+							root.CFrame = CFrame.lookAlong(claimSelf, -away)
 							root.AssemblyLinearVelocity = Vector3.zero
 							task.wait(TpTime.Value / 1000)
 							if not (entitylib.isAlive and best.RootPart and best.RootPart.Parent) then
@@ -29239,7 +29241,8 @@ run(function()
 							-- Use the spot we really stand on now, and where the target is now
 							targetPos = best.RootPart.Position
 							claimSelf = root.Position
-							dir = (targetPos - claimSelf).Unit
+							local toTarget = targetPos - claimSelf
+							dir = toTarget.Magnitude > 0.01 and toTarget.Unit or -away
 						end
 						local ok = pcall(function()
 							bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
@@ -29308,7 +29311,7 @@ run(function()
 		Suffix = function(val)
 			return val == 1 and 'stud' or 'studs'
 		end,
-		Tooltip = 'How far from the target we tell the server we are standing.'
+		Tooltip = 'How far from the target we tell the server we are standing.\n0 = exactly their position.'
 	})
 	Swap = TPAura:CreateToggle({
 		Name = 'Hold sword',
