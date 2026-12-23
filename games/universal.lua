@@ -2990,6 +2990,9 @@ run(function()
 	local AutoJump
 	local AutoJumpCustom
 	local AutoJumpValue
+	local TakeKnockback = {}
+	local KnockbackStart
+	local WasStanding = false
 	local w, s, a, d = 0, 0, 0, 0
 	
 	Speed = vape.Categories.Blatant:CreateModule({
@@ -3003,6 +3006,24 @@ run(function()
 						local state = entitylib.character.Humanoid:GetState()
 						if state == Enum.HumanoidStateType.Climbing then return end
 	
+						-- BedWars sets PlatformStand on every knockback. Leave the push alone until you
+						-- land (0.35s at most), or Speed overwrites it on the next frame.
+						if TakeKnockback.Enabled then
+							local humanoid = entitylib.character.Humanoid
+							local standing = humanoid.PlatformStand
+							if standing and not WasStanding then
+								KnockbackStart = os.clock()
+							end
+							WasStanding = standing
+							if KnockbackStart then
+								local elapsed = os.clock() - KnockbackStart
+								if elapsed < 0.1 or (elapsed < 0.35 and humanoid.FloorMaterial == Enum.Material.Air) then
+									return
+								end
+								KnockbackStart = nil
+							end
+						end
+
 						local movevec = TargetStrafeVector or Options.MoveMethod.Value == 'Direct' and calculateMoveVector(Vector3.new(a + d, 0, w + s)) or entitylib.character.Humanoid.MoveDirection
 						SpeedMethods[Mode.Value](Options, movevec, dt)
 						if AutoJump.Enabled and entitylib.character.Humanoid.FloorMaterial ~= Enum.Material.Air and movevec ~= Vector3.zero then
@@ -3033,6 +3054,8 @@ run(function()
 					end))
 				end
 			else
+				KnockbackStart = nil
+				WasStanding = false
 				if Options.WalkSpeed and entitylib.isAlive then
 					entitylib.character.Humanoid.WalkSpeed = Options.WalkSpeed
 				end
@@ -3126,6 +3149,11 @@ run(function()
 			end
 		end,
 		Default = true
+	})
+	TakeKnockback = Speed:CreateToggle({
+		Name = 'Take Knockback',
+		Default = true,
+		Tooltip = 'Lets hits push you like normal while Speed is on'
 	})
 	AutoJump = Speed:CreateToggle({
 		Name = 'AutoJump',
