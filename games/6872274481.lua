@@ -20224,80 +20224,476 @@ end)
 
 run(function()
 	local AutoTaliyah
-	local Emerald
-	local Diamond
-	local Iron
-	local Amount
-	
-	local function getShopNPC()
-		local shop, items, upgrades, newid = nil, false, false, nil
-		if entitylib.isAlive then
-			local localPosition = entitylib.character.RootPart.Position
-			for _, v in store.shop do
-				if (v.RootPart.Position - localPosition).Magnitude <= 20 then
-					shop = v.Upgrades or v.Shop or nil
-					upgrades = upgrades or v.Upgrades
-					items = items or v.Shop
-					newid = v.Shop and v.Id or newid
+	local Sell
+	local SellAt
+	local Buy
+	local BuyAt
+	local MaxEggs
+	local KeepIron
+	local KeepEmerald
+	local Nests
+	local Plant
+	local Harvest
+	local Fight
+	local Reserve
+	local Advice
+	local label
+
+	local home
+	local bedBroken = false
+	local started
+	local history = {}
+	local planted = {}
+	local harvested = setmetatable({}, {__mode = 'k'})
+	local ownedNests = {}
+	local retryNest = 0
+	local purchasing = false
+	local purchaseStarted = 0
+	local nextPurchase = 0
+
+	local nests = {
+		{item = 'iron_chicken_nest', name = 'Iron Nest', currency = 'iron', price = 60},
+		{item = 'diamond_chicken_nest', name = 'Diamond Nest', currency = 'emerald', price = 2},
+		{item = 'emerald_chicken_nest', name = 'Emerald Nest', currency = 'emerald', price = 4},
+		{item = 'void_chicken_incubator', name = 'Void Incubator', currency = 'emerald', price = 6}
+	}
+
+	local function getAmount(itemType)
+		local total = 0
+		for _, item in store.inventory.inventory.items do
+			if item.itemType == itemType then
+				total += item.amount or 1
+			end
+		end
+		return total
+	end
+
+	-- Same defaults the game uses before the first price change
+	local function getPrice()
+		return workspace:GetAttribute('ChickenPrice') or 30, workspace:GetAttribute('ChickenCurrency') or 'iron'
+	end
+
+	-- The game turns every 100 points of price into 1 emerald
+	local function getWorth()
+		local price, currency = getPrice()
+		return currency == 'emerald' and price * 100 or price
+	end
+
+	local function recordPrice()
+		table.insert(history, getWorth())
+		if #history > 30 then
+			table.remove(history, 1)
+		end
+	end
+
+	-- 0 = as cheap as it gets right now, 1 = as high as it gets. The game rolls prices in a range
+	-- that grows as the match goes on, and the highest price seen shows how far it has grown.
+	-- Returns nil while there are too few prices to tell.
+	local function getRating()
+		local worth, highest = getWorth(), 0
+		for _, v in history do
+			highest = math.max(highest, v)
+		end
+		highest = math.max(highest, worth)
+		if highest > 39 and #history < 3 then
+			return nil
+		end
+		local step = math.clamp(math.ceil((highest - 39) / 50), 0, 40)
+		local base = 14 + 10 * step
+		local low = base / 2
+		local high = base + math.min(25 + 40 * step, 1200)
+		return math.clamp((worth - low) / (high - low), 0, 1)
+	end
+
+	local function getShopId()
+		local position = entitylib.character.RootPart.Position
+		for _, v in store.shop do
+			if v.Shop and v.Id and v.RootPart and (v.RootPart.Position - position).Magnitude <= 20 then
+				return v.Id
+			end
+		end
+	end
+
+	-- The shop takes the item's name now; the old version sent the whole item table
+	local function purchase(itemType, shopId, callback)
+		if purchasing and os.clock() - purchaseStarted > 4 then
+			purchasing = false
+		end
+		if purchasing or os.clock() < nextPurchase then return end
+		purchasing = true
+		purchaseStarted = os.clock()
+		local function done(success)
+			purchasing = false
+			nextPurchase = os.clock() + 0.25
+			if callback then
+				callback(success)
+			end
+		end
+		local ok, promise = pcall(function()
+			return bedwars.Client:Get('BedwarsPurchaseItem'):CallServerAsync({
+				itemType = itemType,
+				shopId = shopId
+			})
+		end)
+		if ok and promise then
+			promise:andThen(function(success)
+				done(success and true or false)
+			end):catch(function()
+				done(false)
+			end)
+		else
+			done(false)
+		end
+	end
+
+	local function nextNest()
+		for _, nest in nests do
+			local bought = ownedNests[nest.item]
+			pcall(function()
+				bought = bought or bedwars.BedwarsShopController.alreadyPurchasedMap[nest.item]
+			end)
+			if not bought then
+				return nest
+			end
+		end
+	end
+
+	local function keepFor(currency)
+		return currency == 'emerald' and KeepEmerald.Value or KeepIron.Value
+	end
+
+	local function findHome()
+		local team = lplr:GetAttribute('Team')
+		if not team then return end
+		for _, bed in collectionService:GetTagged('bed') do
+			if bed:GetAttribute('Team'..team..'NoBreak') then
+				home = bed.Position
+				return
+			end
+		end
+	end
+
+	local function isHome(position)
+		return home and (position - home).Magnitude <= 60
+	end
+
+	local function countPlanted()
+		local count = 0
+		for position in planted do
+			local block = getPlacedBlock(position)
+			if block and block.Name == 'chicken_egg_block' then
+				count += 1
+			elseif os.clock() - planted[position] > 1 then
+				planted[position] = nil
+			end
+		end
+		return count
+	end
+
+	-- Closest flat spot with a block under it and room above, never your own spot, a bed or another egg
+	local function findSpot()
+		local position = entitylib.character.RootPart.Position
+		local best, bestDistance
+		for x = -4, 4 do
+			for z = -4, 4 do
+				if math.abs(x) <= 1 and math.abs(z) <= 1 then continue end
+				for y = -2, 1 do
+					local spot = roundPos(position + Vector3.new(x * 3, y * 3, z * 3))
+					local distance = (spot - position).Magnitude
+					if distance > 14 or planted[spot] or (bestDistance and distance >= bestDistance) then continue end
+					local under = getPlacedBlock(spot - Vector3.new(0, 3, 0))
+					if not under or under.Name == 'bed' or under.Name == 'chicken_egg_block' then continue end
+					if getPlacedBlock(spot) or getPlacedBlock(spot + Vector3.new(0, 3, 0)) then continue end
+					best, bestDistance = spot, distance
 				end
 			end
 		end
-		return shop, items, upgrades, newid
+		return best
 	end
-	
+
+	local function plantEgg()
+		local spot = findSpot()
+		if spot then
+			planted[spot] = os.clock()
+			store.blockPlacer.blockType = 'chicken_egg_block'
+			task.spawn(function()
+				pcall(function()
+					store.blockPlacer:placeBlock(bedwars.BlockController:getBlockPosition(spot))
+				end)
+			end)
+		end
+	end
+
+	local function getReady()
+		local list = {}
+		for _, v in collectionService:GetTagged('HarvestableCrop') do
+			if v.Name == 'chicken_egg_block' and v:GetAttribute('PlacedByUserId') == lplr.UserId then
+				table.insert(list, v)
+			end
+		end
+		return list
+	end
+
+	local function countFighting()
+		local count = 0
+		for _, v in collectionService:GetTagged('Monster') do
+			if v:GetAttribute('PlacedByUserId') == lplr.UserId then
+				count += 1
+			end
+		end
+		return count
+	end
+
+	-- What to do right now, most important first (written for ranked squads)
+	local function getAdvice(state)
+		if state.enemy then
+			if state.health < 0.4 then
+				return 'LOW HP: back off to your team'
+			end
+			return state.fighting < 4 and state.chickens > 0 and 'ENEMY CLOSE: fight next to your chickens' or 'ENEMY CLOSE: fight with your team'
+		end
+		if bedBroken then
+			if state.chickens > 0 then
+				return 'BED GONE: go sell all '..state.chickens..' chickens, buy armor'
+			end
+			return 'BED GONE: stay with your team, do not fight alone'
+		end
+		if state.ready > 0 then
+			return state.ready..' EGGS READY: walk next to them at base'
+		end
+		if state.chickens > 0 and state.rating and state.rating >= SellAt.Value / 100 then
+			return state.shop and 'PRICE HIGH: stay here, selling' or 'PRICE HIGH: run to the shop, sell '..state.chickens
+		end
+		if state.eggs > 0 then
+			return state.home and 'Stand on open ground here, planting eggs' or 'Go back to base to plant '..state.eggs..' eggs'
+		end
+		if state.elapsed < 60 then
+			return 'START: get iron, help cover the bed with wool'
+		end
+		if state.rating and state.rating <= BuyAt.Value / 100 and state.growing < MaxEggs.Value then
+			return state.shop and 'EGGS CHEAP: stay here, buying' or 'EGGS CHEAP: go to the shop and buy'
+		end
+		if state.nest and getAmount(state.nest.currency) >= state.nest.price then
+			return 'Buy the '..state.nest.name..' at the shop'
+		end
+		if state.chickens >= 6 then
+			return 'HOLD: put chickens in your personal chest so you do not lose them'
+		end
+		if state.elapsed < 300 then
+			return 'Guard base while eggs grow, teammates get diamonds and emeralds'
+		end
+		return 'Get emeralds with a teammate, be back when eggs are ready'
+	end
+
 	AutoTaliyah = vape.Categories.Kits:CreateModule({
 		Name = 'AutoTaliyah',
-		Tooltip = 'Automatically buy chickens when it sells for emerald',
+		Tooltip = 'Buys eggs when cheap, plants and harvests them, sells chickens when the price is high and tells you what to do next',
 		Function = function(callback)
 			if callback then
-				local item = bedwars.Shop.getShopItem('chicken_shop_item', lplr)
-				repeat
-					local shopNpc, items, __, id = getShopNPC()
-					if shopNpc and items then
-						local chickenData = (bedwars.TaliyahUtil and bedwars.TaliyahUtil:getPrice()) or {}
-						if (chickenData.currency == 'emerald' and Emerald.Enabled or chickenData.currency == 'iron' and Iron.Enabled or chickenData.currency == 'diamond' and Diamond.Enabled) and chickenData.price >= Amount.Value then
-							bedwars.Client:Get('BedwarsPurchaseItem'):CallServerAsync({
-								shopItem = item,
-								shopId = id
-							}):andThen(function(suc)
-								if suc then
-									bedwars.SoundManager:playSound(bedwars.SoundList.BEDWARS_PURCHASE_ITEM)
-									bedwars.Store:dispatch({
-										type = 'BedwarsAddItemPurchased',
-										itemType = item.itemType
-									})
-									bedwars.BedwarsShopController.alreadyPurchasedMap[item.itemType] = true
-								end
-							end)
-						end
+				table.clear(history)
+				recordPrice()
+				AutoTaliyah:Clean(workspace:GetAttributeChangedSignal('ChickenPrice'):Connect(recordPrice))
+				AutoTaliyah:Clean(vapeEvents.BedwarsBedBreak.Event:Connect(function(bedTable)
+					if bedTable.brokenBedTeam and tostring(bedTable.brokenBedTeam.id) == tostring(lplr:GetAttribute('Team')) then
+						bedBroken = true
 					end
-					task.wait(0.1)
+				end))
+
+				label = Instance.new('TextLabel')
+				label.Size = UDim2.fromOffset(330, 74)
+				label.Position = UDim2.new(0.5, -165, 0, 90)
+				label.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+				label.BackgroundTransparency = 0.25
+				label.TextColor3 = Color3.new(1, 1, 1)
+				label.Font = Enum.Font.GothamMedium
+				label.TextSize = 14
+				label.TextWrapped = true
+				label.Text = ''
+				label.Visible = false
+				label.Parent = vape.gui
+				local corner = Instance.new('UICorner')
+				corner.CornerRadius = UDim.new(0, 8)
+				corner.Parent = label
+				pcall(function()
+					-- Lets you drag the box while your mouse is free
+					Instance.new('UIDragDetector').Parent = label
+				end)
+				AutoTaliyah:Clean(label)
+
+				repeat
+					local active = entitylib.isAlive and store.equippedKit == 'taliyah' and store.matchState == 1
+					if active then
+						local ok, err = pcall(function()
+							started = started or os.clock()
+							if not home then
+								findHome()
+							end
+							local position = entitylib.character.RootPart.Position
+							local humanoid = entitylib.character.Humanoid
+							local price, currency = getPrice()
+							local rating = getRating()
+							local eggs, chickens = getAmount('chicken_egg'), getAmount('chicken_deploy')
+							local growing, ready = countPlanted(), getReady()
+							local fighting = countFighting()
+							local shopId = getShopId()
+							local nest = nextNest()
+							local enemy = entitylib.EntityPosition({Range = 35, Part = 'RootPart', Players = true})
+							local health = humanoid.Health / math.max(humanoid.MaxHealth, 1)
+
+							-- KillauraV2's Fast hits throws chickens too; only let it when it's worth it
+							store.keepChickens = not (Fight.Enabled and enemy and fighting < 4 and (chickens > Reserve.Value or health < 0.4))
+
+							if Harvest.Enabled then
+								for _, v in ready do
+									if (v.Position - position).Magnitude <= 10 and os.clock() - (harvested[v] or 0) > 1 then
+										harvested[v] = os.clock()
+										task.spawn(function()
+											pcall(function()
+												bedwars.Client:Get(remotes.HarvestCrop):CallServer({
+													position = bedwars.BlockController:getBlockPosition(v.Position)
+												})
+											end)
+										end)
+									end
+								end
+							end
+
+							if Plant.Enabled and eggs > 0 and not enemy and not bedBroken and isHome(position) then
+								plantEgg()
+							end
+
+							if shopId then
+								local canSell = chickens > 0 and (bedBroken or rating and rating >= SellAt.Value / 100)
+								local wantEggs = not bedBroken and rating and rating <= BuyAt.Value / 100 and eggs + growing < MaxEggs.Value
+								if Sell.Enabled and canSell then
+									purchase('chicken_shop_item', shopId)
+								elseif Nests.Enabled and nest and not bedBroken and os.clock() > retryNest and getAmount(nest.currency) - keepFor(nest.currency) >= nest.price then
+									purchase(nest.item, shopId, function(success)
+										if success then
+											ownedNests[nest.item] = true
+											pcall(function()
+												bedwars.Store:dispatch({
+													type = 'BedwarsAddItemPurchased',
+													itemType = nest.item
+												})
+											end)
+											notif('AutoTaliyah', 'Bought '..nest.name, 4)
+										else
+											retryNest = os.clock() + 10
+										end
+									end)
+								elseif Buy.Enabled and wantEggs and getAmount(currency) - keepFor(currency) >= price then
+									purchase('chicken_egg', shopId)
+								end
+							end
+
+							label.Visible = Advice.Enabled
+							if Advice.Enabled then
+								local verdict = not rating and 'learning prices' or rating >= SellAt.Value / 100 and 'HIGH' or rating <= BuyAt.Value / 100 and 'LOW' or 'okay'
+								label.Text = getAdvice({
+									enemy = enemy,
+									health = health,
+									fighting = fighting,
+									chickens = chickens,
+									eggs = eggs,
+									growing = growing,
+									ready = #ready,
+									rating = rating,
+									shop = shopId,
+									home = isHome(position),
+									nest = nest,
+									elapsed = os.clock() - started
+								})..'\n1 chicken = '..price..' '..currency..' ('..verdict..')\nEggs '..eggs..'  Growing '..growing..'  Chickens '..chickens
+							end
+						end)
+						if not ok and shared.VapeDeveloper then
+							warn('[AutoTaliyah] '..tostring(err))
+						end
+					else
+						label.Visible = false
+						store.keepChickens = nil
+					end
+					task.wait(0.2)
 				until not AutoTaliyah.Enabled
+			else
+				store.keepChickens = nil
 			end
-		end,
+		end
 	})
-	
-	Iron = AutoTaliyah:CreateToggle({
-		Name = 'Iron',
+	Sell = AutoTaliyah:CreateToggle({
+		Name = 'Auto sell',
 		Default = true,
-		Tooltip = 'Sells ur chicken when the currency is iron'
+		Tooltip = 'Sells chickens when you are near the shop and the price is high'
 	})
-	Emerald = AutoTaliyah:CreateToggle({
-		Name = 'Emerald',
+	SellAt = AutoTaliyah:CreateSlider({
+		Name = 'Sell above',
+		Min = 0,
+		Max = 100,
+		Default = 60,
+		Suffix = '%',
+		Tooltip = '0% is the lowest price possible right now, 100% is the highest'
+	})
+	Buy = AutoTaliyah:CreateToggle({
+		Name = 'Auto buy eggs',
 		Default = true,
-		Tooltip = 'Sells ur chicken when the currency is emerald'
+		Tooltip = 'Buys eggs when you are near the shop and the price is low'
 	})
-	Diamond = AutoTaliyah:CreateToggle({
-		Name = 'Diamond',
-		Default = true,
-		Tooltip = 'Sells ur chicken when the currency is diamond'
+	BuyAt = AutoTaliyah:CreateSlider({
+		Name = 'Buy below',
+		Min = 0,
+		Max = 100,
+		Default = 40,
+		Suffix = '%'
 	})
-	Amount = AutoTaliyah:CreateSlider({
-		Name = 'Amount',
-		Default = 2,
+	MaxEggs = AutoTaliyah:CreateSlider({
+		Name = 'Max eggs',
 		Min = 1,
-		Max = 1000,
-		Tooltip = 'Only sells if the currency is selling for the selected amount'
+		Max = 20,
+		Default = 8,
+		Tooltip = 'Most eggs to hold and grow at once'
+	})
+	KeepIron = AutoTaliyah:CreateSlider({
+		Name = 'Iron to keep',
+		Min = 0,
+		Max = 200,
+		Default = 40,
+		Tooltip = 'Never spends below this, so you can still buy wool and armor'
+	})
+	KeepEmerald = AutoTaliyah:CreateSlider({
+		Name = 'Emeralds to keep',
+		Min = 0,
+		Max = 40,
+		Default = 0
+	})
+	Nests = AutoTaliyah:CreateToggle({
+		Name = 'Auto buy nests',
+		Default = true,
+		Tooltip = 'Better nests give a bigger chance of twin chickens'
+	})
+	Plant = AutoTaliyah:CreateToggle({
+		Name = 'Auto plant',
+		Default = true,
+		Tooltip = 'Plants eggs around you while you are near your bed'
+	})
+	Harvest = AutoTaliyah:CreateToggle({
+		Name = 'Auto harvest',
+		Default = true
+	})
+	Fight = AutoTaliyah:CreateToggle({
+		Name = 'Fight with chickens',
+		Default = true,
+		Tooltip = 'Lets KillauraV2 Fast hits throw spare chickens at enemies. Off keeps them all for selling'
+	})
+	Reserve = AutoTaliyah:CreateSlider({
+		Name = 'Chickens to save',
+		Min = 0,
+		Max = 20,
+		Default = 3,
+		Tooltip = 'Never throws below this many, unless you are low on health'
+	})
+	Advice = AutoTaliyah:CreateToggle({
+		Name = 'Tell me what to do',
+		Default = true
 	})
 end)
 
@@ -26622,7 +27018,7 @@ run(function()
 						local itemMeta = bedwars.ItemMeta[item.itemType]
 						local src = itemMeta and itemMeta.projectileSource
 						-- Skip pearls, they would teleport you
-						if src and item.tool and not item.itemType:find('pearl') then
+						if src and item.tool and not item.itemType:find('pearl') and not (store.keepChickens and item.itemType == 'chicken_deploy') then
 							-- Ammo is the first matching item we carry. Items with no ammo list (life bow,
 							-- snowballs, fireballs) send nil, exactly like the game does. Sending the item's
 							-- own name (e.g. 'life_bow') as ammo made the server throw the shot out (ghost).
