@@ -20434,6 +20434,20 @@ run(function()
 		return list
 	end
 
+	-- Same arm move and chicken sound the game plays when you harvest by hand
+	local function playGrab()
+		pcall(function()
+			bedwars.GameAnimationUtil:playAnimation(lplr, bedwars.AnimationType.PUNCH)
+		end)
+		pcall(function()
+			-- First person hides your body, so move the hand you can see too
+			bedwars.ViewmodelController:playAnimation(bedwars.AnimationType.FP_USE_ITEM)
+		end)
+		pcall(function()
+			require(replicatedStorage['rbxts_include']['node_modules']['@easy-games']['game-core'].out).AudioManager:playAudio(bedwars.SoundList.CHICKEN_ATTACK_1)
+		end)
+	end
+
 	local function countFighting()
 		local count = 0
 		for _, v in collectionService:GetTagged('Monster') do
@@ -20548,6 +20562,7 @@ run(function()
 									if (v.Position - position).Magnitude <= 10 and os.clock() - (harvested[v] or 0) > 1 then
 										harvested[v] = os.clock()
 										task.spawn(function()
+											playGrab()
 											pcall(function()
 												bedwars.Client:Get(remotes.HarvestCrop):CallServer({
 													position = bedwars.BlockController:getBlockPosition(v.Position)
