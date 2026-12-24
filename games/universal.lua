@@ -7977,3 +7977,201 @@ run(function()
 	})
 	
 end)
+
+-- BedWars only: works in the lobby and in matches
+if game.GameId == 2619619496 then
+	run(function()
+		local RankLookup
+		local Username
+		local card, avatar, title, subtitle, icon
+		local searchId = 0
+		local lastSearch = 0
+
+		-- Game modules don't like being loaded from an executor's thread level
+		local function requireGame(module)
+			local old = getthreadidentity and getthreadidentity()
+			if old and setthreadidentity then
+				setthreadidentity(2)
+			end
+			local suc, res = pcall(require, module)
+			if old and setthreadidentity then
+				setthreadidentity(old)
+			end
+			return suc and res or nil
+		end
+
+		local function show(name, text, textColor, userId, image)
+			if not card then return end
+			card.Visible = RankLookup.Enabled
+			title.Text = name
+			subtitle.Text = text
+			subtitle.TextColor3 = textColor or Color3.fromRGB(190, 190, 190)
+			avatar.Image = userId and 'rbxthumb://type=AvatarHeadShot&id='..userId..'&w=150&h=150' or ''
+			icon.Image = image or ''
+		end
+
+		-- Someone in your server can be found by display name too; everyone else needs their username
+		local function findUser(text)
+			local lower = text:lower()
+			for _, v in playersService:GetPlayers() do
+				if v.Name:lower() == lower then
+					return v.UserId, v.Name
+				end
+			end
+			for _, v in playersService:GetPlayers() do
+				if v.DisplayName:lower() == lower then
+					return v.UserId, v.Name
+				end
+			end
+			local suc, id = pcall(function()
+				return playersService:GetUserIdFromNameAsync(text)
+			end)
+			if not suc or not id then return end
+			local suc2, name = pcall(function()
+				return playersService:GetNameFromUserIdAsync(id)
+			end)
+			return id, suc2 and name or text
+		end
+
+		-- Asks the server every time instead of using the game's saved copy, so it's never old.
+		-- Returns ok, division
+		local function fetchDivision(userId)
+			local remotes = requireGame(replicatedStorage.TS.remotes)
+			if not remotes then return false end
+			local finished, success, division = false, false, nil
+			local suc = pcall(function()
+				remotes.default.Client:Get('FetchRanks'):CallServerAsync({userId}):andThen(function(list)
+					if type(list) == 'table' then
+						success = true
+						for _, v in list do
+							if tonumber(v.userId) == userId then
+								division = tonumber(v.rankDivision)
+							end
+						end
+					end
+					finished = true
+				end):catch(function()
+					finished = true
+				end)
+			end)
+			local timeout = os.clock() + 8
+			while suc and not finished and os.clock() < timeout do
+				task.wait(0.05)
+			end
+			return success, division
+		end
+
+		local function search()
+			local text = Username.Value:gsub('^%s*@?', ''):gsub('%s+$', '')
+			if text == '' then return end
+			if not RankLookup.Enabled then
+				RankLookup:Toggle()
+			end
+			if os.clock() - lastSearch < 1 then return end
+			lastSearch = os.clock()
+			searchId += 1
+			local id = searchId
+
+			show(text, 'Searching...')
+			local userId, name = findUser(text)
+			if id ~= searchId then return end
+			if not userId then
+				show(text, 'No Roblox user with that name')
+				return
+			end
+
+			show(name, 'Getting rank...', nil, userId)
+			local success, division = fetchDivision(userId)
+			if id ~= searchId then return end
+			if not success then
+				show(name, "The server didn't answer, try again", nil, userId)
+				return
+			end
+			if not division then
+				show(name, 'Unranked (no rank this season)', nil, userId)
+				return
+			end
+
+			local ranks = requireGame(replicatedStorage.TS.rank['rank-meta'])
+			local meta = ranks and ranks.RankMeta and ranks.RankMeta[division]
+			if meta then
+				-- The game writes Emerald and Nightmare in all caps
+				local rankName = meta.name:lower():gsub('^%l', string.upper)
+				show(name, rankName, meta.color, userId, meta.image)
+			else
+				show(name, 'Rank number '..division, nil, userId)
+			end
+		end
+
+		RankLookup = vape.Categories.Utility:CreateModule({
+			Name = 'RankLookup',
+			Function = function(callback)
+				if card then
+					card.Visible = callback and title.Text ~= ''
+				end
+			end,
+			Tooltip = "Type a username and see that player's ranked division"
+		})
+		Username = RankLookup:CreateTextBox({
+			Name = 'Username',
+			Placeholder = 'Type a username, press enter',
+			Function = function(enter)
+				if enter then
+					task.spawn(search)
+				end
+			end
+		})
+		RankLookup:CreateButton({
+			Name = 'Search',
+			Function = function()
+				task.spawn(search)
+			end,
+			Tooltip = 'Same as pressing enter'
+		})
+
+		card = Instance.new('Frame')
+		card.Name = 'RankLookup'
+		card.Size = UDim2.fromOffset(280, 72)
+		card.Position = UDim2.new(1, -300, 0, 90)
+		card.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+		card.BackgroundTransparency = 0.15
+		card.Visible = false
+		card.Parent = vape.gui
+		local corner = Instance.new('UICorner')
+		corner.CornerRadius = UDim.new(0, 8)
+		corner.Parent = card
+		avatar = Instance.new('ImageLabel')
+		avatar.Size = UDim2.fromOffset(56, 56)
+		avatar.Position = UDim2.fromOffset(8, 8)
+		avatar.BackgroundTransparency = 1
+		avatar.Parent = card
+		icon = Instance.new('ImageLabel')
+		icon.Size = UDim2.fromOffset(48, 48)
+		icon.Position = UDim2.new(1, -56, 0, 12)
+		icon.BackgroundTransparency = 1
+		icon.ScaleType = Enum.ScaleType.Fit
+		icon.Parent = card
+		title = Instance.new('TextLabel')
+		title.Size = UDim2.new(1, -136, 0, 24)
+		title.Position = UDim2.fromOffset(72, 12)
+		title.BackgroundTransparency = 1
+		title.Font = Enum.Font.GothamBold
+		title.TextSize = 15
+		title.TextColor3 = Color3.new(1, 1, 1)
+		title.TextXAlignment = Enum.TextXAlignment.Left
+		title.TextTruncate = Enum.TextTruncate.AtEnd
+		title.Text = ''
+		title.Parent = card
+		subtitle = title:Clone()
+		subtitle.Position = UDim2.fromOffset(72, 36)
+		subtitle.Font = Enum.Font.GothamMedium
+		subtitle.TextSize = 14
+		subtitle.TextWrapped = true
+		subtitle.Parent = card
+		pcall(function()
+			-- Lets you drag the card while your mouse is free
+			Instance.new('UIDragDetector').Parent = card
+		end)
+		vape:Clean(card)
+	end)
+end
