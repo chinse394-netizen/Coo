@@ -7983,7 +7983,7 @@ if game.GameId == 2619619496 then
 	run(function()
 		local RankLookup
 		local Username
-		local card, avatar, title, subtitle, icon
+		local card, avatar, title, subtitle, note, icon
 		local searchId = 0
 		local lastSearch = 0
 
@@ -8000,7 +8000,7 @@ if game.GameId == 2619619496 then
 			return suc and res or nil
 		end
 
-		local function show(name, text, textColor, userId, image)
+		local function show(name, text, textColor, userId, image, detail)
 			if not card then return end
 			card.Visible = RankLookup.Enabled
 			title.Text = name
@@ -8008,6 +8008,7 @@ if game.GameId == 2619619496 then
 			subtitle.TextColor3 = textColor or Color3.fromRGB(190, 190, 190)
 			avatar.Image = userId and 'rbxthumb://type=AvatarHeadShot&id='..userId..'&w=150&h=150' or ''
 			icon.Image = image or ''
+			note.Text = detail or ''
 		end
 
 		-- Someone in your server can be found by display name too; everyone else needs their username
@@ -8033,32 +8034,76 @@ if game.GameId == 2619619496 then
 			return id, suc2 and name or text
 		end
 
-		-- Asks the server every time instead of using the game's saved copy, so it's never old.
-		-- Returns ok, division
-		local function fetchDivision(userId)
-			local remotes = requireGame(replicatedStorage.TS.remotes)
-			if not remotes then return false end
-			local finished, success, division = false, false, nil
-			local suc = pcall(function()
-				remotes.default.Client:Get('FetchRanks'):CallServerAsync({userId}):andThen(function(list)
-					if type(list) == 'table' then
-						success = true
-						for _, v in list do
-							if tonumber(v.userId) == userId then
-								division = tonumber(v.rankDivision)
-							end
-						end
-					end
-					finished = true
-				end):catch(function()
-					finished = true
+		-- Asks the BedWars server directly every time, so the answer is never an old saved one.
+		-- Some of these only exist in the lobby, so give up after a few seconds
+		local function ask(remote, argument)
+			local finished, answer = false, nil
+			task.spawn(function()
+				local suc = pcall(function()
+					requireGame(replicatedStorage.TS.remotes).default.Client:Get(remote):CallServerAsync(argument):andThen(function(res)
+						answer = res
+						finished = true
+					end):catch(function()
+						finished = true
+					end)
 				end)
+				if not suc then
+					finished = true
+				end
 			end)
-			local timeout = os.clock() + 8
-			while suc and not finished and os.clock() < timeout do
+			local timeout = os.clock() + 5
+			while not finished and os.clock() < timeout do
 				task.wait(0.05)
 			end
-			return success, division
+			return type(answer) == 'table' and answer or nil
+		end
+
+		-- The profile page's own numbers: exact points, but only for players in your lobby
+		local function fetchProfile(player)
+			local profile = ask('RequestProfileData', player)
+			if not profile then return end
+			local stats = profile.rankStats
+			if type(stats) ~= 'table' or not tonumber(stats.rankPoints) then
+				return {Unranked = true}
+			end
+			local played = tonumber(stats.matchesPlayed) or 0
+			if played < 5 then
+				return {Unranked = true, Played = played}
+			end
+			local module = requireGame(replicatedStorage.TS.rank['rank-distribution'])
+			if not module then return end
+			local position = tonumber(stats.leaderboardPosition) or -1
+			local suc, res = pcall(function()
+				return module.RankDistribution:getDisplayedRank(stats.rankPoints, position)
+			end)
+			if not suc then return end
+			return {Division = res.division, Points = math.floor(res.rankPoints), Position = position > 0 and position or nil}
+		end
+
+		-- Backups that only give the division. The game itself treats 0 here as "no rank"
+		local function fetchDivision(userId)
+			if game.PlaceId == 6872265039 then
+				local data = ask('NametagDataRequest', userId)
+				local division = data and tonumber(data.rankDivision)
+				if division and division > 0 then
+					return division
+				end
+			end
+			for _, v in ask('FetchRanks', {userId}) or {} do
+				if type(v) == 'table' and tonumber(v.userId) == userId then
+					local division = tonumber(v.rankDivision)
+					if division and division > 0 then
+						return division
+					end
+				end
+			end
+		end
+
+		local function getMeta(division)
+			local ranks = requireGame(replicatedStorage.TS.rank['rank-meta'])
+			local meta = ranks and ranks.RankMeta and ranks.RankMeta[division]
+			-- The game writes Emerald and Nightmare in all caps
+			return meta, meta and meta.name:lower():gsub('^%l', string.upper) or 'Rank number '..division
 		end
 
 		local function search()
@@ -8081,25 +8126,27 @@ if game.GameId == 2619619496 then
 			end
 
 			show(name, 'Getting rank...', nil, userId)
-			local success, division = fetchDivision(userId)
+			local player = playersService:GetPlayerByUserId(userId)
+			local profile = player and game.PlaceId == 6872265039 and fetchProfile(player)
 			if id ~= searchId then return end
-			if not success then
-				show(name, "The server didn't answer, try again", nil, userId)
+			if profile and profile.Unranked then
+				show(name, 'Unranked', nil, userId, nil, profile.Played and profile.Played..'/5 placement matches played' or 'No ranked matches this season')
 				return
-			end
-			if not division then
-				show(name, 'Unranked (no rank this season)', nil, userId)
+			elseif profile then
+				local meta, rankName = getMeta(profile.Division)
+				show(name, rankName..' - '..profile.Points..' RP', meta and meta.color, userId, meta and meta.image, profile.Position and 'Exact, #'..profile.Position..' on the leaderboard' or 'Exact, from their profile')
 				return
 			end
 
-			local ranks = requireGame(replicatedStorage.TS.rank['rank-meta'])
-			local meta = ranks and ranks.RankMeta and ranks.RankMeta[division]
-			if meta then
-				-- The game writes Emerald and Nightmare in all caps
-				local rankName = meta.name:lower():gsub('^%l', string.upper)
-				show(name, rankName, meta.color, userId, meta.image)
+			local division = fetchDivision(userId)
+			if id ~= searchId then return end
+			if division then
+				local meta, rankName = getMeta(division)
+				show(name, rankName, meta and meta.color, userId, meta and meta.image, player and 'Division only, search in lobby for RP' or 'Division only, not in your server')
+			elseif player then
+				show(name, 'No rank found', nil, userId, nil, 'Unranked, or search again in the lobby')
 			else
-				show(name, 'Rank number '..division, nil, userId)
+				show(name, "Can't see their rank", nil, userId, nil, 'Join their lobby and search again')
 			end
 		end
 
@@ -8131,8 +8178,8 @@ if game.GameId == 2619619496 then
 
 		card = Instance.new('Frame')
 		card.Name = 'RankLookup'
-		card.Size = UDim2.fromOffset(280, 72)
-		card.Position = UDim2.new(1, -300, 0, 90)
+		card.Size = UDim2.fromOffset(330, 76)
+		card.Position = UDim2.new(1, -350, 0, 90)
 		card.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
 		card.BackgroundTransparency = 0.15
 		card.Visible = false
@@ -8142,18 +8189,18 @@ if game.GameId == 2619619496 then
 		corner.Parent = card
 		avatar = Instance.new('ImageLabel')
 		avatar.Size = UDim2.fromOffset(56, 56)
-		avatar.Position = UDim2.fromOffset(8, 8)
+		avatar.Position = UDim2.fromOffset(8, 10)
 		avatar.BackgroundTransparency = 1
 		avatar.Parent = card
 		icon = Instance.new('ImageLabel')
 		icon.Size = UDim2.fromOffset(48, 48)
-		icon.Position = UDim2.new(1, -56, 0, 12)
+		icon.Position = UDim2.new(1, -56, 0, 14)
 		icon.BackgroundTransparency = 1
 		icon.ScaleType = Enum.ScaleType.Fit
 		icon.Parent = card
 		title = Instance.new('TextLabel')
 		title.Size = UDim2.new(1, -136, 0, 24)
-		title.Position = UDim2.fromOffset(72, 12)
+		title.Position = UDim2.fromOffset(72, 7)
 		title.BackgroundTransparency = 1
 		title.Font = Enum.Font.GothamBold
 		title.TextSize = 15
@@ -8163,11 +8210,16 @@ if game.GameId == 2619619496 then
 		title.Text = ''
 		title.Parent = card
 		subtitle = title:Clone()
-		subtitle.Position = UDim2.fromOffset(72, 36)
+		subtitle.Position = UDim2.fromOffset(72, 29)
 		subtitle.Font = Enum.Font.GothamMedium
 		subtitle.TextSize = 14
-		subtitle.TextWrapped = true
 		subtitle.Parent = card
+		note = subtitle:Clone()
+		note.Position = UDim2.fromOffset(72, 49)
+		note.Font = Enum.Font.Gotham
+		note.TextSize = 11
+		note.TextColor3 = Color3.fromRGB(150, 150, 150)
+		note.Parent = card
 		pcall(function()
 			-- Lets you drag the card while your mouse is free
 			Instance.new('UIDragDetector').Parent = card
