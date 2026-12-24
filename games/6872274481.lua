@@ -21418,13 +21418,14 @@ run(function()
 	local TeslaPatch
 	local Cover
 	local CoverLayers
+	local TeamBreaks
 	local Mine
 	local Range
 	local Layers
 	local Delay
 	local Blacklist
 	local holes = {}
-	-- Blocks you or a teammate took out on purpose, left alone for a bit
+	-- Blocks you or a teammate took out, left alone for a bit when Skip team breaks is on
 	local opened = {}
 	local mustHold = false
 
@@ -21504,14 +21505,13 @@ run(function()
 
 	TeslaPatch = vape.Categories.World:CreateModule({
 		Name = 'TeslaPatch',
-		Tooltip = "Covers your team's Tesla Coils in blocks and puts them back when enemies break them",
+		Tooltip = "Covers your team's Tesla Coils in blocks and puts them back when they break",
 		Function = function(callback)
 			if callback then
 				TeslaPatch:Clean(vapeEvents.BreakBlockEvent.Event:Connect(function(data)
 					local cell = data.blockRef.blockPosition
 					local player = data.player
-					-- You and teammates break blocks on purpose; anything else (enemies, TNT) gets patched
-					if typeof(player) == 'Instance' and (player == lplr or player:GetAttribute('Team') == lplr:GetAttribute('Team')) then
+					if TeamBreaks.Enabled and typeof(player) == 'Instance' and (player == lplr or player:GetAttribute('Team') == lplr:GetAttribute('Team')) then
 						opened[cell] = os.clock()
 						holes[cell] = nil
 						return
@@ -21585,7 +21585,7 @@ run(function()
 	Cover = TeslaPatch:CreateToggle({
 		Name = 'Cover coil',
 		Default = true,
-		Tooltip = 'Builds blocks around the whole coil. Off only replaces blocks enemies break'
+		Tooltip = 'Builds blocks around the whole coil. Off only replaces blocks that break'
 	})
 	CoverLayers = TeslaPatch:CreateSlider({
 		Name = 'Cover layers',
@@ -21593,6 +21593,10 @@ run(function()
 		Max = 3,
 		Default = 1,
 		Tooltip = '1 fully closes the coil with 9 blocks. More layers need a lot more blocks'
+	})
+	TeamBreaks = TeslaPatch:CreateToggle({
+		Name = 'Skip team breaks',
+		Tooltip = 'Leaves a block open for 15 seconds when you or a teammate breaks it. Off patches every break right away'
 	})
 	Mine = TeslaPatch:CreateToggle({
 		Name = 'My coils too',
