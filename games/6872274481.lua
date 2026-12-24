@@ -5990,6 +5990,42 @@ run(function()
 		Tooltip = 'Prevents slowing down when using items.'
 	})
 end)
+run(function()
+	local AntiGloop
+
+	-- The game puts the gloop slow in a list on your side. Take out only that one, so potions,
+	-- kits and other slows still work like normal
+	local function clearSlow(character)
+		local slow = character:GetAttribute('GlueSlow')
+		if not slow then return end
+		local status = bedwars.SprintController:getMovementStatusModifier()
+		for modifier in status:getModifiers() do
+			if modifier.moveSpeedMultiplier == slow and modifier.blockSprint == false then
+				status:removeModifier(modifier)
+			end
+		end
+	end
+
+	local function watch(character)
+		if not character then return end
+		AntiGloop:Clean(character:GetAttributeChangedSignal('GlueSlow'):Connect(function()
+			-- Runs after the game's own code has added the slow
+			task.defer(clearSlow, character)
+		end))
+		clearSlow(character)
+	end
+
+	AntiGloop = vape.Categories.Blatant:CreateModule({
+		Name = 'AntiGloop',
+		Function = function(callback)
+			if callback then
+				AntiGloop:Clean(lplr.CharacterAdded:Connect(watch))
+				watch(lplr.Character)
+			end
+		end,
+		Tooltip = 'Gloop no longer slows you down'
+	})
+end)
 local Attacking
 run(function()
 	local Killaura
