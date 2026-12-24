@@ -5992,6 +5992,48 @@ run(function()
 end)
 run(function()
 	local AntiGloop
+	local SkipGrounded
+	local GROUNDED_BLOCK = 'status-effect:grounded'
+	local statusUtil
+	local oldIsActive
+	local oldBlockAbility
+
+	-- The game asks isActive before a pearl, glider, grapple or launch pad. Only the answer for
+	-- your own Grounded is changed, other players and other effects stay true
+	local function hookGrounded()
+		if oldIsActive then return end
+		statusUtil = require(replicatedStorage.TS['status-effect']['status-effect-util']).StatusEffectUtil
+		oldIsActive = statusUtil.isActive
+		statusUtil.isActive = function(self, entity, effect)
+			if effect == 'grounded' and entity and entity == lplr.Character then
+				return false
+			end
+			return oldIsActive(self, entity, effect)
+		end
+
+		-- Abilities are locked in a separate list
+		local abilities = bedwars.AbilityController
+		oldBlockAbility = abilities.blockAbility
+		abilities.blockAbility = function(self, ability, id)
+			if id == GROUNDED_BLOCK then return end
+			return oldBlockAbility(self, ability, id)
+		end
+		for ability, info in abilities.blockedAbilities do
+			if table.find(info.blockerIds, GROUNDED_BLOCK) then
+				abilities:unblockAbility(ability, GROUNDED_BLOCK)
+			end
+		end
+	end
+
+	local function unhookGrounded()
+		if not oldIsActive then return end
+		statusUtil.isActive = oldIsActive
+		oldIsActive = nil
+		if oldBlockAbility then
+			bedwars.AbilityController.blockAbility = oldBlockAbility
+			oldBlockAbility = nil
+		end
+	end
 
 	-- The game puts the gloop slow in a list on your side. Take out only that one, so potions,
 	-- kits and other slows still work like normal
@@ -6021,9 +6063,26 @@ run(function()
 			if callback then
 				AntiGloop:Clean(lplr.CharacterAdded:Connect(watch))
 				watch(lplr.Character)
+				if SkipGrounded.Enabled then
+					hookGrounded()
+				end
+			else
+				unhookGrounded()
 			end
 		end,
 		Tooltip = 'Gloop no longer slows you down'
+	})
+	SkipGrounded = AntiGloop:CreateToggle({
+		Name = 'Skip Grounded',
+		Default = true,
+		Function = function(callback)
+			if callback and AntiGloop.Enabled then
+				hookGrounded()
+			else
+				unhookGrounded()
+			end
+		end,
+		Tooltip = 'Lets you try pearls, gliders and dashes while glued. The server can still say no'
 	})
 end)
 local Attacking
