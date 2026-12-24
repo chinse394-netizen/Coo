@@ -3168,6 +3168,39 @@ run(function()
 end)
 
 run(function()
+	local RealKillerName
+	local hook
+	local old
+
+	RealKillerName = vape.Categories.Utility:CreateModule({
+		Name = 'RealKillerName',
+		Function = function(callback)
+			local feed = bedwars.KillFeedController
+			if callback then
+				local original = feed.addToKillFeed
+				old = original
+				hook = function(self, data, ...)
+					local killer, victim = data and data.killer, data and data.victim
+					if RealKillerName.Enabled and killer and victim and killer.userId and victim.userId == lplr.UserId then
+						local plr = playersService:GetPlayerByUserId(killer.userId)
+						-- Leave players the game is hiding on purpose (streamer mode) hidden
+						if plr and not plr:GetAttribute('DisguiseUsername') and not plr:GetAttribute('DisguiseDisplayName') then
+							killer.name = plr.Name
+						end
+					end
+					return original(self, data, ...)
+				end
+				feed.addToKillFeed = hook
+			elseif feed.addToKillFeed == hook then
+				-- Only undo it if UI Cleanup hasn't put its own change on top
+				feed.addToKillFeed = old
+			end
+		end,
+		Tooltip = 'When you die, your kill feed shows the killer\'s real username, not their display name'
+	})
+end)
+
+run(function()
 	local FastBreak
 	local Time
 	
