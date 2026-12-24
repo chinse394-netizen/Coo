@@ -21428,10 +21428,11 @@ run(function()
 	local holes = {}
 	-- Blocks you or a teammate took out, left alone for a bit when Skip team breaks is on
 	local opened = {}
-	local mustHold = false
-	-- The block we took out, what you held before it, and when we last placed
-	local heldTool, previousTool
-	local lastPlace = 0
+	-- Spots the server kept refusing, skipped for a while
+	local refused = {}
+	-- Set while a block is in your hand
+	local burst
+	local nextBurst = 0
 
 	-- Every coil stores who placed it, so enemy coils are never counted
 	local function isTeamCoil(coil)
@@ -21477,7 +21478,7 @@ run(function()
 						-- Only straight below the coil, so it doesn't dig out a floor under the walls
 						if y < 0 and (x ~= 0 or z ~= 0) then continue end
 						local cell = base + Vector3.new(x, y, z)
-						if holes[cell] or os.clock() - (opened[cell] or -100) < 15 or getPlacedBlock(cell * 3) then continue end
+						if holes[cell] or os.clock() - (opened[cell] or -100) < 15 or os.clock() < (refused[cell] or 0) or getPlacedBlock(cell * 3) then continue end
 						holes[cell] = {Broken = os.clock(), Tried = 0, Fails = 0, Cover = true}
 					end
 				end
@@ -21512,13 +21513,70 @@ run(function()
 		return count < 200
 	end
 
-	-- Gives back what you were holding, unless you already picked something else yourself
-	local function putAway()
+	-- Clicking (bow, pearl, sword, breaking) or Killaura fighting: your hand is off limits
+	local function isBusy()
+		return inputService:IsMouseButtonPressed(0) or store.KillauraTarget ~= nil
+	end
+
+	local function selectSlot(slot)
+		table.insert(swapTimes, os.clock())
+		bedwars.Store:dispatch({
+			type = 'InventorySelectHotbarSlot',
+			slot = slot
+		})
+	end
+
+	-- Switches the real hotbar slot when it can. Only swapping the hand makes the game put the old
+	-- item back after every placed block
+	local function startBurst(item)
 		local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
-		if heldTool and previousTool and hand and hand.Value == heldTool then
-			switchItem(previousTool, 0)
+		if not hand or not item.tool or not canSwap() then return end
+		local slot = getHotbar(item.tool)
+		burst = {
+			Started = os.clock(),
+			Tool = item.tool,
+			Item = item.itemType,
+			Slot = slot,
+			OldSlot = store.inventory.hotbarSlot,
+			OldTool = hand.Value
+		}
+		if hand.Value == item.tool then return end
+		if slot then
+			selectSlot(slot)
+			local timeout = os.clock() + 0.3
+			repeat
+				task.wait(0.05)
+			until hand.Value == item.tool or os.clock() > timeout
+		else
+			switchItem(item.tool, 0.1)
 		end
-		heldTool, previousTool = nil, nil
+	end
+
+	local function endBurst()
+		local old = burst
+		burst = nil
+		if not old then return end
+		nextBurst = os.clock() + 1.5
+		if old.OldTool == old.Tool then return end
+		if old.Slot then
+			-- A different slot now means you picked something yourself, so leave it
+			if store.inventory.hotbarSlot == old.Slot and old.OldSlot then
+				selectSlot(old.OldSlot)
+			end
+		else
+			local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+			if hand and hand.Value == old.Tool and old.OldTool then
+				switchItem(old.OldTool, 0)
+			end
+		end
+	end
+
+	local function pickedOther()
+		if burst.Slot then
+			return store.inventory.hotbarSlot ~= burst.Slot
+		end
+		local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+		return not hand or hand.Value ~= burst.Tool
 	end
 
 	-- The server won't place a block inside you
@@ -21541,6 +21599,7 @@ run(function()
 						return
 					end
 					if isNearTeamCoil(cell) then
+						refused[cell] = nil
 						holes[cell] = {Broken = os.clock(), Tried = 0, Fails = 0}
 					end
 				end))
@@ -21556,14 +21615,15 @@ run(function()
 						local closest, closestDistance
 						for cell, hole in holes do
 							local position = cell * 3
-							if os.clock() - hole.Broken > 30 or hole.Fails >= 25 or not isNearTeamCoil(cell) then
+							if os.clock() - hole.Broken > 30 or not isNearTeamCoil(cell) then
+								holes[cell] = nil
+							elseif (hole.Held or 0) >= 3 then
+								-- Held the block and it still won't go in, so stop bothering you with it
+								refused[cell] = os.clock() + 20
 								holes[cell] = nil
 							elseif getPlacedBlock(position) then
 								-- Give a fresh break a moment to clear before calling it filled
 								if hole.Cover or os.clock() - hole.Broken > 0.5 then
-									if hole.Fails > 2 then
-										mustHold = true
-									end
 									holes[cell] = nil
 								end
 							else
@@ -21576,36 +21636,41 @@ run(function()
 							end
 						end
 
+						if burst and (isBusy() or pickedOther() or os.clock() - burst.Started > 1) then
+							endBurst()
+						end
+
 						local item = closest and getBlock()
 						if item then
-							local hole = holes[closest]
-							hole.Tried = os.clock()
-							hole.Fails += 1
-							lastPlace = os.clock()
-							local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
-							-- With Auto switch off, only take the block out if placing without it isn't getting through
-							local hold = AutoSwitch.Enabled or mustHold or hole.Fails > 2
-							if hold and hand and item.tool and hand.Value ~= item.tool and canSwap() then
-								if hand.Value ~= heldTool then
-									previousTool = hand.Value
-								end
-								heldTool = item.tool
-								switchItem(item.tool, 0.1)
+							if AutoSwitch.Enabled and not burst and not isBusy() and os.clock() > nextBurst then
+								startBurst(item)
 							end
-							task.spawn(function()
-								pcall(bedwars.placeBlock, closest * 3, item.itemType)
-							end)
+							local hole = holes[closest]
+							local held = burst ~= nil
+							-- Without the block in hand, only try a few times per hole
+							if hole and (held or hole.Fails < 3) then
+								hole.Tried = os.clock()
+								hole.Fails += 1
+								if held then
+									hole.Held = (hole.Held or 0) + 1
+								end
+								lastPlace = os.clock()
+								task.spawn(function()
+									pcall(bedwars.placeBlock, closest * 3, held and burst.Item or item.itemType)
+								end)
+							end
 						end
 					end
-					-- Keep the block out between holes so it swaps once per batch, not once per block
-					if heldTool and os.clock() - lastPlace > 0.5 then
-						putAway()
+					-- Done: give your item back right away
+					if burst and os.clock() - math.max(lastPlace, burst.Started) > 0.2 then
+						endBurst()
 					end
 					task.wait(0.05)
 				until not TeslaPatch.Enabled
 			else
-				putAway()
+				endBurst()
 				table.clear(holes)
+				table.clear(refused)
 				table.clear(opened)
 			end
 		end
@@ -21625,7 +21690,7 @@ run(function()
 	AutoSwitch = TeslaPatch:CreateToggle({
 		Name = 'Auto switch',
 		Default = true,
-		Tooltip = 'Holds the block while placing, then goes back to what you had'
+		Tooltip = 'Takes the block out for 1 second at most, then goes back to what you had. Never while you are clicking or fighting'
 	})
 	TeamBreaks = TeslaPatch:CreateToggle({
 		Name = 'Skip team breaks',
