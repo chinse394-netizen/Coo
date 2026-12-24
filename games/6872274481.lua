@@ -21418,6 +21418,7 @@ run(function()
 	local TeslaPatch
 	local Cover
 	local CoverLayers
+	local AutoSwitch
 	local TeamBreaks
 	local Mine
 	local Range
@@ -21428,6 +21429,9 @@ run(function()
 	-- Blocks you or a teammate took out, left alone for a bit when Skip team breaks is on
 	local opened = {}
 	local mustHold = false
+	-- The block we took out, what you held before it, and when we last placed
+	local heldTool, previousTool
+	local lastPlace = 0
 
 	-- Every coil stores who placed it, so enemy coils are never counted
 	local function isTeamCoil(coil)
@@ -21497,6 +21501,26 @@ run(function()
 		return best
 	end
 
+	-- The server takes 300 item swaps a minute in total, so leave plenty for Killaura
+	local function canSwap()
+		local count = 0
+		for _, v in swapTimes do
+			if os.clock() - v < 60 then
+				count += 1
+			end
+		end
+		return count < 200
+	end
+
+	-- Gives back what you were holding, unless you already picked something else yourself
+	local function putAway()
+		local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+		if heldTool and previousTool and hand and hand.Value == heldTool then
+			switchItem(previousTool, 0)
+		end
+		heldTool, previousTool = nil, nil
+	end
+
 	-- The server won't place a block inside you
 	local function isInsideMe(position)
 		local offset = position - entitylib.character.RootPart.Position
@@ -21557,26 +21581,30 @@ run(function()
 							local hole = holes[closest]
 							hole.Tried = os.clock()
 							hole.Fails += 1
-							-- Only take the block out if placing without holding it isn't getting through
+							lastPlace = os.clock()
 							local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
-							local old = (mustHold or hole.Fails > 2) and hand and hand.Value
-							if old and item.tool and old ~= item.tool then
+							-- With Auto switch off, only take the block out if placing without it isn't getting through
+							local hold = AutoSwitch.Enabled or mustHold or hole.Fails > 2
+							if hold and hand and item.tool and hand.Value ~= item.tool and canSwap() then
+								if hand.Value ~= heldTool then
+									previousTool = hand.Value
+								end
+								heldTool = item.tool
 								switchItem(item.tool, 0.1)
-							else
-								old = nil
 							end
 							task.spawn(function()
 								pcall(bedwars.placeBlock, closest * 3, item.itemType)
 							end)
-							if old then
-								task.wait(0.05)
-								switchItem(old, 0)
-							end
 						end
+					end
+					-- Keep the block out between holes so it swaps once per batch, not once per block
+					if heldTool and os.clock() - lastPlace > 0.5 then
+						putAway()
 					end
 					task.wait(0.05)
 				until not TeslaPatch.Enabled
 			else
+				putAway()
 				table.clear(holes)
 				table.clear(opened)
 			end
@@ -21593,6 +21621,11 @@ run(function()
 		Max = 3,
 		Default = 1,
 		Tooltip = '1 fully closes the coil with 9 blocks. More layers need a lot more blocks'
+	})
+	AutoSwitch = TeslaPatch:CreateToggle({
+		Name = 'Auto switch',
+		Default = true,
+		Tooltip = 'Holds the block while placing, then goes back to what you had'
 	})
 	TeamBreaks = TeslaPatch:CreateToggle({
 		Name = 'Skip team breaks',
