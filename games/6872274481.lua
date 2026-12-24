@@ -6731,6 +6731,16 @@ run(function()
 		return ItemType and (ItemType:find('headhunter', 1, true) or ItemType:find('tactical', 1, true) or store.equippedKit == 'archer')
 	end
 
+	-- The game doesn't start a shot where it aims from: it moves it 0.8 right and 0.6 down first.
+	-- Aiming without that lands every shot a stud off, so heads get missed and strafers slip by
+	local function GetRealStart(From, Direction, Projectile)
+		if Projectile == 'owl_projectile' or Direction.Magnitude < 0.01 then
+			return From
+		end
+		local Rel = type(bedwars.BowConstantsTable) == 'table' and bedwars.BowConstantsTable or {}
+		return (CFrame.new(From, From + Direction) * CFrame.new(Rel.RelX or 0.8, Rel.RelY or -0.6, Rel.RelZ or 0)).Position
+	end
+
 	local function IsDisguised(Ent)
 		if not Ent.Player then
 			return false
@@ -6917,7 +6927,9 @@ run(function()
 					local ProjectileSpeed = BaseSpeed * ((FullCharge() or not Aim.Enabled) and 1 or LaunchData.velocityMultiplier)
 					local OffsetPosition = LaunchPosition + (LaunchData.projectile == 'owl_projectile' and Vector3.zero or LaunchData.fromPositionOffset)
 					local Tool = store.hand and store.hand.tool
-					local PartName = TargetPart.Value == 'Dynamic' and (IsHeadshotProjectile(Tool and Tool.Name) and 'Head' or 'RootPart') or TargetPart.Value
+					local Headshots = IsHeadshotProjectile(Tool and Tool.Name)
+					-- Built-in: head only when headshots do more damage, body for the rest (bigger target)
+					local PartName = (BuiltIn.Enabled or TargetPart.Value == 'Dynamic') and (Headshots and 'Head' or 'RootPart') or TargetPart.Value
 					local Filtered = false
 					local HorizontalScale = BuiltIn.Enabled and 1 or Horizontal.Value
 					local VerticalScale = BuiltIn.Enabled and 1 or Vertical.Value
@@ -6945,19 +6957,26 @@ run(function()
 							end
 						end
 
-						local AimPart = GetTargetPart(Ent, PartName)
+						local Measured = getMeasuredVelocity(Ent)
+						local Airborne = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(Measured.Y) > 0.5
+						-- Heads are too easy to miss mid jump, so take the body hit there
+						local AimPart = GetTargetPart(Ent, BuiltIn.Enabled and Airborne and 'RootPart' or PartName)
+						local AimPoint = AimPart.Position
+						if Headshots and AimPart.Name == 'Head' then
+							-- A little high, or the arrow's hit box touches the chest too and it counts as a body shot
+							AimPoint += Vector3.new(0, 0.25, 0)
+						end
+						local Start = GetRealStart(OffsetPosition, AimPoint - OffsetPosition, LaunchData.projectile)
 						-- Lead with the target's measured speed. The replicated one is often zero or
 						-- stale for other players and always zero for NPCs moved by CFrame, and v2
 						-- only trusts the speed it's given when it matches what it sees, so a bad
 						-- value made it throw away the lead it should have used.
-						local Measured = getMeasuredVelocity(Ent)
 						local Velocity = LaunchData.projectile == 'telepearl' and Vector3.zero or Measured
-						local Airborne = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(Measured.Y) > 0.5
-						local AimPosition, _, TravelTime = Prediction.SolveTrajectory(OffsetPosition, ProjectileSpeed, Gravity, AimPart.Position, Velocity, PlayerGravity, Ent.HipHeight, Ent.Jumping and 42.6 or nil, AirRay, Airborne, Ent.RootPart.Position, Ent.RootPart, nil, true)
+						local AimPosition, _, TravelTime = Prediction.SolveTrajectory(Start, ProjectileSpeed, Gravity, AimPoint, Velocity, PlayerGravity, Ent.HipHeight, Ent.Jumping and 42.6 or nil, AirRay, Airborne, Ent.RootPart.Position, Ent.RootPart, nil, true)
 						if AimPosition and TravelTime and (HorizontalScale ~= 1 or VerticalScale ~= 1) then
 							local Rise = (Velocity.Y * TravelTime) - (PlayerGravity * TravelTime * TravelTime * 0.5)
 							local Lead = Vector3.new(Velocity.X * TravelTime * (HorizontalScale - 1), Rise * (VerticalScale - 1), Velocity.Z * TravelTime * (HorizontalScale - 1))
-							local AdjustedPosition, _, AdjustedTime = Prediction.SolveTrajectory(OffsetPosition, ProjectileSpeed, Gravity, AimPart.Position + Lead, Velocity, PlayerGravity, Ent.HipHeight, Ent.Jumping and 42.6 or nil, AirRay, Airborne, Ent.RootPart.Position, Ent.RootPart, nil, true)
+							local AdjustedPosition, _, AdjustedTime = Prediction.SolveTrajectory(Start, ProjectileSpeed, Gravity, AimPoint + Lead, Velocity, PlayerGravity, Ent.HipHeight, Ent.Jumping and 42.6 or nil, AirRay, Airborne, Ent.RootPart.Position, Ent.RootPart, nil, true)
 							if AdjustedPosition then
 								AimPosition, TravelTime = AdjustedPosition, AdjustedTime or TravelTime
 							end
@@ -6967,7 +6986,10 @@ run(function()
 							return nil
 						end
 
-						local LaunchVelocity = (AimPosition - OffsetPosition).Unit * ProjectileSpeed
+						local LaunchVelocity = (AimPosition - Start).Unit * ProjectileSpeed
+						-- Leading turned the shot a bit, which moves the real start too, so correct for it
+						local RealStart = GetRealStart(OffsetPosition, LaunchVelocity, LaunchData.projectile)
+						LaunchVelocity = (LaunchVelocity - (RealStart - Start) / math.max(TravelTime, 0.001)).Unit * ProjectileSpeed
 						local Blocked = false
 						if Targets.Walls.Enabled or BuiltIn.Enabled then
 							if not Filtered then
@@ -6981,7 +7003,7 @@ run(function()
 								Filtered = true
 							end
 
-							if not TrajectoryClear(OffsetPosition, LaunchVelocity, Gravity, TravelTime, ArcCheck) then
+							if not TrajectoryClear(RealStart, LaunchVelocity, Gravity, TravelTime, ArcCheck) then
 								if Targets.Walls.Enabled then
 									return nil
 								end
