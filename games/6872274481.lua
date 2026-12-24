@@ -2955,18 +2955,99 @@ end)
 
 run(function()
 	local AutoDodge
+	local BuiltIn
 	local DodgeRange
 	local ReactTime
 	local HitRadius
 	local DodgeSpeed
 	local VoidDepth
 
+	-- This was missing before, so every dodge crashed right as it started
+	local rayCheck = RaycastParams.new()
+	rayCheck.RespectCanCollide = true
 	local nextScan = 0
 	local dodgeDir = nil
 	local dodgeUntil = 0
 	-- Parts spawned since AutoDodge turned on, with the time they appeared. Projectiles are
 	-- always spawned, so watching new parts is enough and avoids sweeping the whole map.
 	local watched = {}
+
+	-- Yours and your team's arrows can't hurt you. Traps and turrets have no shooter, so keep those
+	local function isHarmless(model)
+		local id = model and model:GetAttribute('ProjectileShooter')
+		if not id then
+			return model ~= nil and playersService:GetPlayerFromCharacter(model) ~= nil
+		end
+		if id == lplr.UserId then
+			return true
+		end
+		local shooter = playersService:GetPlayerByUserId(id)
+		local team = lplr:GetAttribute('Team')
+		return shooter ~= nil and team ~= nil and shooter:GetAttribute('Team') == team
+	end
+
+	-- Follows the arrow's curve against you standing still and against you walking on, since good
+	-- players lead their shots. Returns seconds until it reaches you and where it passes
+	local function getThreat(position, velocity, gravity, myPos, walking, radius, react)
+		local bestTime, bestPoint
+		for _, moving in {Vector3.zero, walking} do
+			local t = 0
+			while t <= react and (not bestTime or t < bestTime) do
+				local point = position + velocity * t - Vector3.new(0, gravity * t * t / 2, 0)
+				local offset = point - (myPos + moving * t)
+				if math.abs(offset.Y) < 5 and Vector3.new(offset.X, 0, offset.Z).Magnitude < radius then
+					bestTime, bestPoint = t, point - moving * t
+					break
+				end
+				t += 0.01
+			end
+		end
+		return bestTime, bestPoint
+	end
+
+	-- Ground all the way along the step (with room to spare) and no wall in it
+	local function isSafe(from, dir)
+		if workspace:Raycast(from, dir * 5, rayCheck) then
+			return false
+		end
+		for _, distance in {3, 6, 9} do
+			if not workspace:Raycast(from + dir * distance, Vector3.new(0, -VoidDepth.Value, 0), rayCheck) then
+				return false
+			end
+		end
+		return true
+	end
+
+	-- Sideways to the shot, on whichever side already takes you away from it
+	local function pickSide(velocity, point, root)
+		local flat = Vector3.new(velocity.X, 0, velocity.Z)
+		if flat.Magnitude < 0.1 then
+			flat = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+		end
+		flat = flat.Unit
+		local side = Vector3.new(-flat.Z, 0, flat.X)
+		local lean = side:Dot(root.Position - point)
+		if math.abs(lean) < 0.5 then
+			-- Dead center: carry on the way you're already going
+			lean = side:Dot(root.AssemblyLinearVelocity)
+		end
+		if lean < 0 then
+			side = -side
+		end
+		if isSafe(root.Position, side) then
+			return side
+		end
+		return isSafe(root.Position, -side) and -side or nil
+	end
+
+	local function stop(root)
+		if dodgeDir and root then
+			-- Don't let the push carry you on after the arrow is gone
+			local vel = root.AssemblyLinearVelocity
+			root.AssemblyLinearVelocity = Vector3.new(0, vel.Y, 0)
+		end
+		dodgeDir = nil
+	end
 
 	AutoDodge = vape.Categories.Blatant:CreateModule({
 		Name = 'AutoDodge',
@@ -2981,7 +3062,7 @@ run(function()
 						watched[obj] = os.clock()
 					end
 				end))
-				AutoDodge:Clean(runService.RenderStepped:Connect(function()
+				AutoDodge:Clean(runService.PreSimulation:Connect(function()
 					if not entitylib.isAlive then
 						dodgeDir = nil
 						return
@@ -2990,75 +3071,54 @@ run(function()
 					if not root then return end
 					local myPos = root.Position
 					local now = os.clock()
-					-- Scan for incoming projectiles on a throttle so the full sweep never lags the game.
+					rayCheck.FilterDescendantsInstances = {gameCamera, lplr.Character}
+
+					-- Scan on a throttle so it never lags the game
 					if now >= nextScan then
-						nextScan = now + 0.04
-						local bestTime
-						local bestDir
+						nextScan = now + 0.025
+						local range = BuiltIn.Enabled and 250 or DodgeRange.Value
+						local react = BuiltIn.Enabled and 0.7 or ReactTime.Value
+						local radius = BuiltIn.Enabled and 4.5 or HitRadius.Value
+						local walking = entitylib.character.Humanoid.MoveDirection * entitylib.character.Humanoid.WalkSpeed
+						local bestTime, bestPoint, bestVelocity
 						for obj, addedAt in watched do
-							-- Projectiles live a few seconds at most, so forget old or removed parts.
+							-- Projectiles live a few seconds at most, so forget old or removed parts
 							if now - addedAt > 6 or not obj.Parent then
 								watched[obj] = nil
-							else
-								local vel = obj.AssemblyLinearVelocity
-								local speed = vel.Magnitude
-								-- Arrows and thrown projectiles move fast, which skips the static map parts.
-								if speed > 60 then
-									local rel = myPos - obj.Position
-									-- Only parts within range that are actually heading toward me.
-									if rel.Magnitude < DodgeRange.Value and vel:Dot(rel) > 0 then
-										local model = obj:FindFirstAncestorOfClass('Model')
-										local isChar = model and playersService:GetPlayerFromCharacter(model)
-										if not isChar then
-											-- Time of the projectile's closest approach to me.
-											local t = vel:Dot(rel) / (speed * speed)
-											if t > 0 and t < ReactTime.Value then
-												local closest = obj.Position + vel * t
-												if (closest - myPos).Magnitude < HitRadius.Value then
-													if not bestTime or t < bestTime then
-														bestTime = t
-														local flat = Vector3.new(vel.X, 0, vel.Z)
-														if flat.Magnitude < 0.1 then
-															flat = root.CFrame.LookVector * Vector3.new(1, 0, 1)
-														end
-														flat = flat.Unit
-														-- Step sideways, perpendicular to the shot's path.
-														bestDir = Vector3.new(-flat.Z, 0, flat.X)
-													end
-												end
-											end
-										end
-									end
-								end
+								continue
+							end
+							local vel = obj.AssemblyLinearVelocity
+							local rel = myPos - obj.Position
+							-- Only fast parts in range that are heading toward you
+							if vel.Magnitude < 40 or rel.Magnitude > range or vel:Dot(rel) <= 0 then continue end
+							local model = obj:FindFirstAncestorOfClass('Model')
+							if isHarmless(model) then
+								watched[obj] = nil
+								continue
+							end
+							local meta = model and bedwars.ProjectileMeta[model.Name]
+							local t, point = getThreat(obj.Position, vel, meta and meta.gravitationalAcceleration or 35, myPos, walking, radius, react)
+							-- A wall in the way already stops it
+							if t and (not bestTime or t < bestTime) and not workspace:Raycast(obj.Position, (myPos - obj.Position) * 0.9, rayCheck) then
+								bestTime, bestPoint, bestVelocity = t, point, vel
 							end
 						end
-						if bestDir then
-							-- Pick the side with ground under it so we never step into the void.
-							local function groundOk(dir)
-								local probe = myPos + dir * 6
-								rayCheck.FilterDescendantsInstances = {gameCamera, lplr.Character}
-								rayCheck.CollisionGroup = root.CollisionGroup
-								return workspace:Raycast(probe, Vector3.new(0, -VoidDepth.Value, 0), rayCheck) ~= nil
-							end
-							local dir = bestDir
-							if not groundOk(dir) then
-								dir = groundOk(-dir) and -dir or nil
-							end
+						if bestTime then
+							-- Keep the side you started with, or two arrows make you shake in place
+							local dir = dodgeDir and isSafe(myPos, dodgeDir) and dodgeDir or pickSide(bestVelocity, bestPoint, root)
 							if dir then
 								dodgeDir = dir
-								dodgeUntil = now + 0.15
+								dodgeUntil = now + 0.12
 							end
 						end
 					end
-					-- Push sideways for a short burst, but bail if the ground ahead just vanished.
-					if dodgeDir and now < dodgeUntil then
-						local probe = myPos + dodgeDir * 4
-						rayCheck.FilterDescendantsInstances = {gameCamera, lplr.Character}
-						rayCheck.CollisionGroup = root.CollisionGroup
-						if workspace:Raycast(probe, Vector3.new(0, -VoidDepth.Value, 0), rayCheck) then
+
+					-- Push sideways, but stop at once if the ground ahead runs out
+					if dodgeDir then
+						if now < dodgeUntil and isSafe(myPos, dodgeDir) then
 							root.AssemblyLinearVelocity = (dodgeDir * DodgeSpeed.Value) + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
 						else
-							dodgeDir = nil
+							stop(root)
 						end
 					end
 				end))
@@ -3068,6 +3128,11 @@ run(function()
 			end
 		end,
 		Tooltip = 'auto sidesteps incoming arrows n projectiles\nchecks for ground first so it never dodges u into the void'
+	})
+	BuiltIn = AutoDodge:CreateToggle({
+		Name = 'Built-in settings',
+		Default = true,
+		Tooltip = 'Uses tested range, react time and hit radius instead of the sliders. Dodge speed and void depth still use yours'
 	})
 	DodgeRange = AutoDodge:CreateSlider({
 		Name = 'Detect range',
