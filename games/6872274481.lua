@@ -6789,6 +6789,9 @@ run(function()
 	-- so this does catsix's EntityMouse + Check: try each in order until one can be hit.
 	local function GetCandidates()
 		local list = {}
+		-- Built-in: people outside your FOV still get aimed at, but only when nobody is inside it.
+		-- Without this a small circle means no aim help at all on most shots
+		local outside = {}
 		if not entitylib.isAlive then
 			return list
 		end
@@ -6803,10 +6806,14 @@ run(function()
 			local position, vis = gameCamera:WorldToViewportPoint(v.RootPart.Position)
 			if not vis then continue end
 			local mag = (mouse - Vector2.new(position.X, position.Y)).Magnitude
-			if mag > FOV.Value then continue end
+			local inside = mag <= FOV.Value
+			if not inside and not (BuiltIn.Enabled and mag <= 1000) then continue end
 			if entitylib.isVulnerable(v) then
-				table.insert(list, {Entity = v, Magnitude = v.Target and -1 or mag, World = v.Target and -1 or worldDist})
+				table.insert(inside and list or outside, {Entity = v, Magnitude = v.Target and -1 or mag, World = v.Target and -1 or worldDist})
 			end
+		end
+		if #list == 0 then
+			list = outside
 		end
 		if #list > 1 then
 			if Sort.Value == 'Distance' then
@@ -27799,6 +27806,110 @@ run(function()
 				local frameDt = 1 / 60
 				local pingAhead = 0.035
 				local lastPingRead = 0
+
+				-- How long our hits really take to reach the server, learned from the time it stamps on each
+				-- one. Half the ping is only a guess, and being 15ms off costs about 2 hits every 10 seconds.
+				-- Keeps a chance for every delay from 0 to 300ms and sharpens it with each hit that lands.
+				local delayStep = 0.002
+				local delayCount = 151
+				local delayNoise = 0.0035
+				local delays
+				local learnPing
+				local learnedStamp = 0
+				-- Server times of our last sword sends
+				local hitSends = {}
+				-- When the server last told us our sword hit each target
+				local swordHeard = setmetatable({}, {__mode = 'k'})
+
+				-- Chance that a bell curve lands below z
+				local function below(z)
+					return 1 / (1 + math.exp(math.clamp(-1.702 * z, -60, 60)))
+				end
+
+				local function startDelays(center)
+					delays = table.create(delayCount, 0)
+					local total = 0
+					for i = 1, delayCount do
+						local off = ((i - 1) * delayStep - center) / 0.012
+						delays[i] = math.exp(-off * off / 2) + 0.0001
+						total += delays[i]
+					end
+					for i = 1, delayCount do
+						delays[i] /= total
+					end
+					pingAhead = center
+				end
+
+				local function checkPing(ping)
+					if not delays then
+						learnPing = ping
+						startDelays(ping)
+					elseif math.abs(ping - learnPing) > 0.02 then
+						-- Your ping really changed, so move with it and learn again from there
+						startDelays(math.clamp(pingAhead + ping - learnPing, 0, 0.3))
+						learnPing = ping
+					end
+				end
+
+				local function learnDelay(stamp, gap)
+					local before = learnedStamp
+					learnedStamp = stamp
+					if not delays then return end
+					local sends = {}
+					for _, sent in hitSends do
+						if sent < stamp and stamp - sent < 0.35 then
+							table.insert(sends, sent)
+						end
+					end
+					while hitSends[1] and hitSends[1] < stamp do
+						table.remove(hitSends, 1)
+					end
+					if #sends == 0 then return end
+					-- Stamped the very first frame it could be: an earlier send may have come too soon and been refused
+					local first = before > 0 and stamp - before < 5 and stamp - before - gap < 1 / 120
+					local new, total = table.create(delayCount, 0), 0
+					for i = 1, delayCount do
+						local delay = (i - 1) * delayStep
+						local fit, allEarly = 0, 1
+						for _, sent in sends do
+							local early = below((stamp - 1 / 60 - sent - delay) / delayNoise)
+							fit += allEarly * math.max(below((stamp - sent - delay) / delayNoise) - early, 0)
+							if first then
+								allEarly *= early
+								if allEarly < 0.000001 then break end
+							end
+						end
+						new[i] = delays[i] * (fit + 0.02)
+					end
+					-- Spread it a little each time so it can follow your ping
+					local mean = 0
+					for i = 1, delayCount do
+						delays[i] = new[i] * 0.96 + (new[i - 1] or new[1]) * 0.02 + (new[i + 1] or new[delayCount]) * 0.02
+						total += delays[i]
+					end
+					for i = 1, delayCount do
+						delays[i] /= total
+						mean += (i - 1) * delayStep * delays[i]
+					end
+					pingAhead = mean
+				end
+
+				-- Chance a hit sent now gets there before this many seconds, so too early to count
+				local function earlyChance(limit)
+					if not delays then return 1 end
+					local chance = 0
+					for i = 1, delayCount do
+						chance += delays[i] * below((limit - (i - 1) * delayStep) / delayNoise)
+					end
+					return chance
+				end
+
+				local heardConn = vapeEvents.EntityDamageEvent.Event:Connect(function(event)
+					-- 0 is a sword hit. Fast hits arrows also stamp the target, so those can't be learned from
+					if event.damageType == 0 and event.fromEntity == lplr.Character and typeof(event.entityInstance) == 'Instance' then
+						swordHeard[event.entityInstance] = os.clock()
+					end
+				end)
 				local hbConn = runService.Heartbeat:Connect(function(dt)
 					frameDt = frameDt * 0.9 + math.min(dt, 0.1) * 0.1
 				end)
@@ -28240,7 +28351,7 @@ run(function()
 										-- The server takes only 300 sword events a minute. A backup costs an extra event, so only
 										-- add one while there is room; without a backup, wait 18 frames (the server always takes that).
 										-- This keeps hitting at full speed in short fights and never runs into the limit in long ones.
-										local lowRoom = sentLastMinute() >= 285
+										local lowRoom = sentLastMinute() >= 292
 										-- Out of room for backups: a standing target still takes every hit at 17 frames
 										-- without one, so only slow to 18 frames while they move. Before, every hit slowed
 										-- to 18 once a long fight used up the room, about 5% fewer hits from then on.
@@ -28256,8 +28367,13 @@ run(function()
 												return game:GetService('Stats').Network.ServerStatsItem['Data Ping']:GetValue()
 											end)
 											if okPing and type(pingMs) == 'number' and pingMs > 0 then
-												pingAhead = pingAhead * 0.7 + math.clamp(pingMs / 2000, 0, 0.25) * 0.3
+												checkPing(math.clamp(pingMs / 2000, 0, 0.25))
 											end
+										end
+										-- Our last sword hit just showed up: learn how long it really took to get there
+										if lastHit > learnedStamp and swordHeard[v.Character] and os.clock() - swordHeard[v.Character] < 0.15 then
+											swordHeard[v.Character] = nil
+											learnDelay(lastHit, gapTicks * tickLen)
 										end
 										-- Send early by one-way ping plus half a frame, so low FPS does not make hits late.
 										local ahead = pingAhead + frameDt / 2
@@ -28265,8 +28381,8 @@ run(function()
 										-- got rejected, this one lands on the next frame and still counts.
 										if secondAt and serverNow >= secondAt - ahead then
 											secondAt = nil
-											if not lowRoom then
-												sendHit()
+											if sendHit() then
+												table.insert(hitSends, serverNow)
 											end
 										end
 										if serverNow >= arriveAt - ahead then
@@ -28282,10 +28398,16 @@ run(function()
 												end
 											end
 											local sent = sendHit()
-											-- Queue the backup to arrive one server frame after the 1st.
-											secondAt = sent and (math.max(arriveAt, serverNow + ahead) + tickLen) or nil
+											-- Queue a backup one server frame later, but only when this one could be early. Doing it
+											-- every time used 420 events a minute, and the server throws out everything past 300
+											local backupAt = math.max(arriveAt, serverNow + ahead) + tickLen
+											secondAt = sent and base > 0 and sentLastMinute() < 262 and earlyChance(stampAt - tickLen - serverNow) > 0.12 and backupAt or nil
 											if sent then
-												pendingHit = {char = v.Character, before = lastHit, due = secondAt}
+												table.insert(hitSends, serverNow)
+												if #hitSends > 8 then
+													table.remove(hitSends, 1)
+												end
+												pendingHit = {char = v.Character, before = lastHit, due = backupAt}
 												store.attackReach = (delta.Magnitude * 100) // 1 / 100
 												store.attackReachUpdate = tick() + 1
 												else
@@ -28408,6 +28530,7 @@ run(function()
 					task.wait(1 / math.clamp((kaBuiltIn() and 120 or UpdateRate.Value) * 4, 240, 1000))
 				until (not Killaura.Enabled) or runId ~= myRun
 				hbConn:Disconnect()
+				heardConn:Disconnect()
 				faceConn:Disconnect()
 				runService:UnbindFromRenderStep('KillauraV2SilentFace')
 				silentFacePart = nil
