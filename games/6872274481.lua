@@ -133,7 +133,9 @@ local function collection(tags, module, customadd, customremove)
 		end
 		table.clear(connections)
 		table.clear(objs)
-		table.clear(self)
+		if self then
+			table.clear(self)
+		end
 	end
 	if module then
 		module:Clean(cleanFunc)
@@ -510,8 +512,12 @@ local sortmethods = {
 local measuredVel = setmetatable({}, {__mode = 'k'})
 local measuredPos = setmetatable({}, {__mode = 'k'})
 local measuredTime = setmetatable({}, {__mode = 'k'})
+local measuredAt = 0
 vape:Clean(runService.RenderStepped:Connect(function()
 	local now = tick()
+	-- 60 times a second is plenty. More than that on high FPS only costs FPS and makes the speed jumpy
+	if now - measuredAt < 0.0155 then return end
+	measuredAt = now
 	for _, ent in entitylib.List do
 		local key = ent.Character
 		local root = ent.RootPart
@@ -1619,8 +1625,8 @@ run(function()
 		end))
 	end
 
-	store.blocks = collection('block', gui)
-	store.shop = collection({'BedwarsItemShop', 'TeamUpgradeShopkeeper'}, gui, function(tab, obj)
+	store.blocks = collection('block', vape)
+	store.shop = collection({'BedwarsItemShop', 'TeamUpgradeShopkeeper'}, vape, function(tab, obj)
 		table.insert(tab, {
 			Id = obj.Name,
 			RootPart = obj,
@@ -1628,7 +1634,7 @@ run(function()
 			Upgrades = obj:HasTag('TeamUpgradeShopkeeper')
 		})
 	end)
-	store.enchant = collection({'enchant-table', 'broken-enchant-table'}, gui, nil, function(tab, obj, tag)
+	store.enchant = collection({'enchant-table', 'broken-enchant-table'}, vape, nil, function(tab, obj, tag)
 		if obj:HasTag('enchant-table') and tag == 'broken-enchant-table' then return end
 		obj = table.find(tab, obj)
 		if obj then
@@ -11609,6 +11615,27 @@ run(function()
 		return distance > 2
 	end
 	
+	local function nearCorner(poscheck, pos)
+		local startpos = poscheck - Vector3.new(3, 3, 3)
+		local endpos = poscheck + Vector3.new(3, 3, 3)
+		local check = poscheck + (pos - poscheck).Unit * 100
+		return Vector3.new(math.clamp(check.X, startpos.X, endpos.X), math.clamp(check.Y, startpos.Y, endpos.Y), math.clamp(check.Z, startpos.Z, endpos.Z))
+	end
+	
+	local function blockProximity(pos)
+		local mag, returned = 60
+		local tab = getBlocksInPoints(bedwars.BlockController:getBlockPosition(pos - Vector3.new(21, 21, 21)), bedwars.BlockController:getBlockPosition(pos + Vector3.new(21, 21, 21)))
+		for _, v in tab do
+			local blockpos = nearCorner(v, pos)
+			local newmag = (pos - blockpos).Magnitude
+			if newmag < mag then
+				mag, returned = newmag, blockpos
+			end
+		end
+		table.clear(tab)
+		return returned
+	end
+	
 	local function executeBlockIn()
 		if placing then return end
 		placing = true
@@ -11738,7 +11765,6 @@ run(function()
 				task.wait(0.1)
 			end
 			
-			restoreSlot()
 			setCPS(originalCPS)
 			placing = false
 		end)
@@ -14669,7 +14695,6 @@ run(function()
 	local queue, queueHead, queueTail = {}, 1, 0
 	local reapplyPending = false
 	local measuredFPS, worstFrameMs, peakFrameMs, frames, sampleStart = 0, 0, 0, 0, os.clock()
-	local CHUNK = 300
 	local extraText = 'scanning'
 	local effectClasses = {
 		ParticleEmitter = true,
@@ -14693,16 +14718,29 @@ run(function()
 		return false
 	end
 
+	-- Some properties can't be changed on every executor. After 5 fails in a row with no success, stop
+	-- trying, or every single part on the map wastes time on an error
+	local failed, worked = {}, {}
+
 	local function set(object, prop, value)
+		if (failed[prop] or 0) >= 5 and not worked[prop] then return end
 		local ok, old = pcall(getProp, object, prop)
+		if not ok then
+			failed[prop] = (failed[prop] or 0) + 1
+			return
+		end
 		if not ok or old == nil or old == value then return end -- already fine: nothing to save
 		local propTable = saved[prop]
 		if not propTable then
 			propTable = setmetatable({}, {__mode = 'k'})
 			saved[prop] = propTable
 		end
-		if propTable[object] == nil then propTable[object] = old end
-		pcall(setProp, object, prop, value)
+		if pcall(setProp, object, prop, value) then
+			worked[prop] = true
+			if propTable[object] == nil then propTable[object] = old end
+		else
+			failed[prop] = (failed[prop] or 0) + 1
+		end
 	end
 
 	local function restoreAll()
@@ -14719,13 +14757,23 @@ run(function()
 	end
 
 	-- Walk up the tree once instead of looping every player for every part.
+	-- Characters are looked up from a list made twice a second, which is a lot cheaper than asking Roblox
+	-- about every model
+	local characters, charactersAt = {}, 0
 	local function getCharacterInfo(object)
+		if os.clock() - charactersAt > 0.5 then
+			charactersAt = os.clock()
+			table.clear(characters)
+			for _, player in playersService:GetPlayers() do
+				if player.Character then
+					characters[player.Character] = player
+				end
+			end
+		end
 		local node = object
 		while node and node ~= workspace do
-			if node.ClassName == 'Model' then
-				local player = playersService:GetPlayerFromCharacter(node)
-				if player then return true, player == lplr end
-			end
+			local player = characters[node]
+			if player then return true, player == lplr end
 			node = node.Parent
 		end
 		return false, false
@@ -14968,12 +15016,10 @@ run(function()
 	end
 
 	local function rescan()
-		table.clear(queue)
-		queueHead, queueTail = 1, 0
 		clearDistance()
-		for _, object in workspace:GetDescendants() do
-			queueObject(object)
-		end
+		-- Use the list as it is. The queue skips what it doesn't need, so there's no freeze here
+		queue = workspace:GetDescendants()
+		queueHead, queueTail = 1, #queue
 	end
 
 	local function applyFpsCap()
@@ -15033,19 +15079,23 @@ run(function()
 						frames, sampleStart = 0, now
 					end
 
-					if HitregBoost.Enabled and killauraRunning() then return end
+					-- Hitreg Boost used to stop all of this the whole time Killaura was on, so the map never
+					-- got cleaned up and the list of new parts grew forever. Now it only slows down mid-fight
+					local fighting = HitregBoost.Enabled and store.KillauraTarget ~= nil
 					updateDistance(now)
 					if queueHead > queueTail then return end
-					local workChunk = HitregBoost.Enabled and killauraRunning() and math.max(50, math.floor(CHUNK / 4)) or CHUNK
-					local stop = math.min(queueHead + workChunk - 1, queueTail)
-					for i = queueHead, stop do
-						local object = queue[i]
-						queue[i] = nil
-						if object and object.Parent then
-							processObject(object)
+					local stopAt = os.clock() + (fighting and 0.0002 or 0.0015)
+					repeat
+						for _ = 1, 25 do
+							local object = queue[queueHead]
+							queue[queueHead] = nil
+							queueHead += 1
+							if object and object.Parent then
+								processObject(object)
+							end
+							if queueHead > queueTail then break end
 						end
-					end
-					queueHead = stop + 1
+					until queueHead > queueTail or os.clock() > stopAt
 					if queueHead > queueTail then
 						queueHead, queueTail = 1, 0
 					end
@@ -16472,8 +16522,8 @@ run(function()
 						task.delay(broken, function()
 							for _ = 1, 3 do
 								local call = bedwars.Client:Get(remotes.CannonLaunch):CallServer({cannonBlockPos = blockpos})
-								if humanoid:GetState() ~= Enum.HumanoidStateType.Jumping then
-									humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+								if entitylib.character.Humanoid:GetState() ~= Enum.HumanoidStateType.Jumping then
+									entitylib.character.Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
 								end
 								if call then
 									bedwars.breakBlock(block, true, true)
@@ -16529,8 +16579,8 @@ run(function()
 							task.delay(broken, function()
 								for _ = 1, 3 do
 									local call = bedwars.Client:Get(remotes.CannonLaunch):CallServer({cannonBlockPos = blockpos})
-									if humanoid:GetState() ~= Enum.HumanoidStateType.Jumping then
-										humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+									if entitylib.character.Humanoid:GetState() ~= Enum.HumanoidStateType.Jumping then
+										entitylib.character.Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
 									end
 									if call then
 										bedwars.breakBlock(block, true, true)
@@ -17043,7 +17093,7 @@ run(function()
 		Function = function(callback)
 			if callback then
 				AutoHonor:Clean(vapeEvents.EntityDeathEvent.Event:Connect(function(deathTable)
-					if deathTable.finalKill and deathTable.entityInstance == lplr.Character and isEveryoneDead() and store.matchState ~= 2 then
+					if deathTable.finalKill and deathTable.entityInstance == lplr.Character and #bedwars.Store:getState().Party.members <= 0 and store.matchState ~= 2 then
 						pcall(honorPlayers)
 					end
 				end))
@@ -17763,25 +17813,6 @@ run(function()
 		local blocks = assets:FindFirstChild("Blocks")
 		if not blocks then return nil end
 		return blocks:FindFirstChild(skinName)
-	end
-
-	local function keepOriginalInvisible(tool)
-		local conn
-		conn = RunService.RenderStepped:Connect(function()
-			if not tool or not tool.Parent then
-				conn:Disconnect()
-				return
-			end
-			for _, d in ipairs(tool:GetDescendants()) do
-				if d:IsA("BasePart") and not d:IsDescendantOf(tool:FindFirstChild("LOCAL_ITEM_RESKIN") or game) then
-					d.LocalTransparencyModifier = 1
-					d.Transparency = 1
-				elseif (d:IsA("Decal") or d:IsA("Texture")) and not d:IsDescendantOf(tool:FindFirstChild("LOCAL_ITEM_RESKIN") or game) then
-					d.Transparency = 1
-				end
-			end
-		end)
-		table.insert(connections, conn)
 	end
 
 	local function getCurrentMappings()
@@ -20441,6 +20472,7 @@ run(function()
 	local AutoTaliyah
 	local Smart
 	local Sell
+	local SellIron
 	local SellAt
 	local Buy
 	local BuyAt
@@ -20527,7 +20559,12 @@ run(function()
 		end
 	end
 
-	local function recordPrice()
+	-- Every price change this match, kept even while the module is off so it has them all when you
+	-- turn it on. Both attributes can change at once, so wait for both and save one price
+	local recording = false
+	local function savePrice()
+		recording = false
+		local price, currency = getPrice()
 		if priceChangedAt then
 			-- Keep the shortest gap seen: a price that rolls the same number twice looks like a long gap
 			local gap = os.clock() - priceChangedAt
@@ -20536,11 +20573,25 @@ run(function()
 			end
 		end
 		priceChangedAt = os.clock()
-		table.insert(history, getWorth())
-		if #history > 30 then
+		table.insert(history, {Price = price, Currency = currency, Worth = getWorth()})
+		if #history > 400 then
 			table.remove(history, 1)
 		end
 	end
+
+	local function recordPrice()
+		if recording then return end
+		recording = true
+		task.defer(savePrice)
+	end
+
+	if workspace:GetAttribute('ChickenPrice') then
+		-- Loaded partway through a price, so save it but don't time it
+		local price, currency = getPrice()
+		table.insert(history, {Price = price, Currency = currency, Worth = getWorth()})
+	end
+	vape:Clean(workspace:GetAttributeChangedSignal('ChickenPrice'):Connect(recordPrice))
+	vape:Clean(workspace:GetAttributeChangedSignal('ChickenCurrency'):Connect(recordPrice))
 
 	-- 0 = as cheap as it gets right now, 1 = as high as it gets. The game rolls prices in a range
 	-- that grows as the match goes on, and the highest price seen shows how far it has grown.
@@ -20548,7 +20599,7 @@ run(function()
 	local function getRating()
 		local worth, highest = getWorth(), 0
 		for _, v in history do
-			highest = math.max(highest, v)
+			highest = math.max(highest, v.Worth)
 		end
 		highest = math.max(highest, worth)
 		if highest > 39 and #history < 3 then
@@ -20559,6 +20610,93 @@ run(function()
 		local low = base / 2
 		local high = base + math.min(25 + 40 * step, 1200)
 		return math.clamp((worth - low) / (high - low), 0, 1)
+	end
+
+	-- Should this chicken go for iron? Compares the price to every iron price seen this match. Prices
+	-- climb all match, so it also has to be good for right now (rating), or everything looks great
+	local function getIronAdvice(price, currency, iron, rating)
+		local count, beaten, best, total = 0, 0, 0, 0
+		for index = 1, #history - 1 do
+			local seen = history[index]
+			if seen.Currency == 'iron' then
+				count += 1
+				total += seen.Price
+				best = math.max(best, seen.Price)
+				if price > seen.Price then
+					beaten += 1
+				end
+			end
+		end
+		if count < 3 then
+			return false, 'learning ('..count..' of 3 past iron prices)'
+		end
+		local past = 'usual '..math.floor(total / count + 0.5)..', best '..best
+		if currency ~= 'iron' then
+			return false, 'price is in emeralds now ('..past..')'
+		end
+
+		local share = beaten / count
+		local emeralds, recent = 0, 0
+		for index = math.max(#history - 6, 1), #history - 1 do
+			recent += 1
+			if history[index].Currency == 'emerald' then
+				emeralds += 1
+			end
+		end
+		if iron < 60 and share >= 0.5 and rating and rating >= 0.5 then
+			return true, 'YES, you are low on iron ('..past..')'
+		end
+		if emeralds / recent >= 0.5 then
+			return false, 'NO, wait for an emerald price ('..past..')'
+		end
+		local text = 'beats '..math.floor(share * 100)..'% of past prices ('..past..')'
+		if share >= 0.8 and rating and rating >= 0.6 then
+			return true, 'YES, '..text
+		end
+		return false, 'NO, '..text
+	end
+
+	-- Seconds since the match really started, from the game's own clock
+	local function getMatchTime()
+		local ok, startTime = pcall(function()
+			return bedwars.Store:getState().Game.startTime
+		end)
+		local elapsed = ok and type(startTime) == 'number' and workspace:GetServerTimeNow() - startTime
+		if elapsed and elapsed >= 0 and elapsed < 7200 then
+			return elapsed
+		end
+		return os.clock() - started
+	end
+
+	-- The next thing on the game's event list (diamond upgrade, bed destruction...)
+	local function getNextEvent()
+		local name, soonest
+		pcall(function()
+			local now = workspace:GetServerTimeNow()
+			for _, event in bedwars.Store:getState().Game.matchEvents do
+				local left = event.time - now
+				if left > 0 and (not soonest or left < soonest) then
+					name, soonest = event.name, left
+				end
+			end
+		end)
+		return name, soonest
+	end
+
+	-- Seconds to run somewhere at normal sprint speed
+	local function getWalkTime(from, to)
+		return ((to - from) * Vector3.new(1, 0, 1)).Magnitude / 20
+	end
+
+	local function getShopWalk(position)
+		local best
+		for _, v in store.shop do
+			if v.Shop and v.RootPart then
+				local walk = getWalkTime(position, v.RootPart.Position)
+				best = math.min(best or walk, walk)
+			end
+		end
+		return best
 	end
 
 	local function getShopId()
@@ -20815,8 +20953,16 @@ run(function()
 		if state.ready > 0 then
 			return state.ready..' EGGS READY: walk next to them at base'
 		end
-		if state.chickens > 0 and state.rating and state.rating >= sellAt() then
-			return state.shop and 'PRICE HIGH: stay here, selling' or 'PRICE HIGH: run to the shop, sell '..state.chickens
+		local high = state.rating and state.rating >= sellAt()
+		if state.chickens > 0 and (high or state.sellIron) then
+			local reason = high and 'PRICE HIGH' or 'GOOD IRON PRICE'
+			if state.shop then
+				return reason..': stay here, sell '..state.chickens
+			end
+			if state.nextPrice and state.shopWalk and state.shopWalk > state.nextPrice then
+				return reason..' but it changes in '..state.nextPrice..'s, too far to make it'
+			end
+			return reason..': run to the shop, sell '..state.chickens..(state.shopWalk and ' ('..math.ceil(state.shopWalk)..'s run)' or '')
 		end
 		if state.eggs > 0 then
 			return state.home and 'Stand on open ground here, planting eggs' or 'Go back to base to plant '..state.eggs..' eggs'
@@ -20833,8 +20979,11 @@ run(function()
 		if state.chickens >= 6 then
 			return 'HOLD: put chickens in your personal chest so you do not lose them'
 		end
-		if state.soonest and state.soonest < 15 then
-			return 'Egg ready in '..math.ceil(state.soonest)..'s, head to base'
+		if state.soonest and not state.home and state.homeWalk and state.soonest <= state.homeWalk + 3 then
+			return 'LEAVE NOW: egg ready in '..math.ceil(state.soonest)..'s, base is a '..math.ceil(state.homeWalk)..'s run'
+		end
+		if state.soonest and state.home and state.soonest < 10 then
+			return 'Stay at base, egg ready in '..math.ceil(state.soonest)..'s'
 		end
 		if state.elapsed < 300 then
 			return 'Guard base while eggs grow, teammates get diamonds and emeralds'
@@ -20847,11 +20996,6 @@ run(function()
 		Tooltip = 'Buys eggs when cheap, plants and harvests them, sells chickens when the price is high and tells you what to do next',
 		Function = function(callback)
 			if callback then
-				table.clear(history)
-				recordPrice()
-				-- Turned on partway through a price, so don't time this first one
-				priceChangedAt = nil
-				AutoTaliyah:Clean(workspace:GetAttributeChangedSignal('ChickenPrice'):Connect(recordPrice))
 				AutoTaliyah:Clean(vapeEvents.BedwarsBedBreak.Event:Connect(function(bedTable)
 					if bedTable.brokenBedTeam and tostring(bedTable.brokenBedTeam.id) == tostring(lplr:GetAttribute('Team')) then
 						bedBroken = true
@@ -20879,8 +21023,8 @@ run(function()
 				end
 
 				label = Instance.new('TextLabel')
-				label.Size = UDim2.fromOffset(350, 92)
-				label.Position = UDim2.new(0.5, -175, 0, 90)
+				label.Size = UDim2.fromOffset(390, 128)
+				label.Position = UDim2.new(0.5, -195, 0, 90)
 				label.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
 				label.BackgroundTransparency = 0.25
 				label.TextColor3 = Color3.new(1, 1, 1)
@@ -20920,6 +21064,11 @@ run(function()
 							local nest = nextNest()
 							local enemy = entitylib.EntityPosition({Range = 35, Part = 'RootPart', Players = true})
 							local health = humanoid.Health / math.max(humanoid.MaxHealth, 1)
+							local matchTime = getMatchTime()
+							local sellIron, ironText = getIronAdvice(price, currency, getAmount('iron'), rating)
+							sellIron = sellIron and SellIron.Enabled
+							-- A new price can't be timed until a full one has gone by
+							local nextPrice = priceGap and priceChangedAt and math.ceil(math.max(priceGap - (os.clock() - priceChangedAt), 0))
 
 							-- KillauraV2's Fast hits throws chickens too; only let it when it's worth it
 							store.keepChickens = not (Fight.Enabled and enemy and fighting < 4 and (chickens > Reserve.Value or health < 0.4))
@@ -20933,6 +21082,8 @@ run(function()
 							end
 							if chickens > 0 and rating and rating >= sellAt() and not shopId then
 								tell('sell', 'Price is HIGH ('..price..' '..currency..'). Go sell '..chickens..' chickens')
+							elseif chickens > 0 and sellIron and not shopId then
+								tell('iron', 'Good iron price ('..price..'). Go sell for iron')
 							end
 							if #ready > 0 and not isHome(position) then
 								tell('ready', #ready..' eggs are ready at base')
@@ -20960,9 +21111,9 @@ run(function()
 							end
 
 							if shopId then
-								local canSell = chickens > 0 and (bedBroken or rating and rating >= sellAt())
+								local canSell = chickens > 0 and (bedBroken or sellIron or rating and rating >= sellAt())
 								-- The Iron Nest barely helps by itself, so wait until the Diamond one is in reach
-								local nestReady = nest and (nest.item ~= 'iron_chicken_nest' or getAmount('emerald') >= 2 or os.clock() - started > 240)
+								local nestReady = nest and (nest.item ~= 'iron_chicken_nest' or getAmount('emerald') >= 2 or matchTime > 240)
 								-- The last two cost a lot; keep the same again for eggs or they leave you broke
 								if nest and nest.price >= 4 and nest.currency == 'emerald' and getAmount('emerald') < nest.price * 2 then
 									nestReady = false
@@ -20997,8 +21148,8 @@ run(function()
 
 							label.Visible = Advice.Enabled
 							if Advice.Enabled then
-								local verdict = not rating and 'learning prices' or rating >= sellAt() and 'SELL' or rating <= buyAt() and 'BUY' or 'WAIT'
-								local nextPrice = priceGap and #history >= 3 and math.ceil(math.max(priceGap - (os.clock() - priceChangedAt), 0))
+								local verdict = not rating and 'learning prices' or rating >= sellAt() and 'SELL' or sellIron and 'SELL FOR IRON' or rating <= buyAt() and 'BUY' or 'WAIT'
+								local eventName, eventLeft = getNextEvent()
 								label.Text = getAdvice({
 									enemy = enemy,
 									health = health,
@@ -21013,8 +21164,12 @@ run(function()
 									shop = shopId,
 									home = isHome(position),
 									nest = nest,
-									elapsed = os.clock() - started
-								})..'\n1 chicken = '..price..' '..currency..' ('..verdict..')'..(nextPrice and '  new price in ~'..nextPrice..'s' or '')..'\nEggs '..eggs..'  Growing '..growing..'  Ready '..#ready..'  Chickens '..chickens..'\nSold '..soldCount..' for '..earned.emerald..' emerald, '..earned.iron..' iron'
+									sellIron = sellIron,
+									nextPrice = nextPrice,
+									shopWalk = getShopWalk(position),
+									homeWalk = home and getWalkTime(position, home),
+									elapsed = matchTime
+								})..'\nMatch '..string.format('%d:%02d', matchTime // 60, matchTime % 60)..(eventName and '  '..eventName..' in '..string.format('%d:%02d', eventLeft // 60, eventLeft % 60) or '')..'\n1 chicken = '..price..' '..currency..' ('..verdict..')'..(nextPrice and '  new price in ~'..nextPrice..'s' or '')..'\nSell for iron? '..ironText..'\nEggs '..eggs..'  Growing '..growing..'  Ready '..#ready..'  Chickens '..chickens..'\nSold '..soldCount..' for '..earned.emerald..' emerald, '..earned.iron..' iron'
 							end
 						end)
 						if not ok and shared.VapeDeveloper then
@@ -21043,6 +21198,11 @@ run(function()
 		Name = 'Auto sell',
 		Default = true,
 		Tooltip = 'Sells chickens when you are near the shop and the price is high'
+	})
+	SellIron = AutoTaliyah:CreateToggle({
+		Name = 'Sell for iron',
+		Default = true,
+		Tooltip = 'Also sells when the iron price is good compared to every iron price this match. Auto sell has to be on too'
 	})
 	SellAt = AutoTaliyah:CreateSlider({
 		Name = 'Sell above',
@@ -21647,6 +21807,7 @@ run(function()
 	local refused = {}
 	-- Set while a block is in your hand
 	local burst
+	local lastPlace = 0
 	local nextBurst = 0
 
 	-- Every coil stores who placed it, so enemy coils are never counted
@@ -21954,6 +22115,41 @@ run(function()
     local HiveAutoPatch
     local HiveProtectedLayers
     local HivePlacementSpeed
+
+    -- Strongest block first. TNT would blow the hive up, so it's left out
+    local function getBlocks()
+        local blocks = {}
+        for _, item in store.inventory.inventory.items do
+            local meta = bedwars.ItemMeta[item.itemType]
+            local block = meta and meta.block
+            if block and block.health and block.greedyMesh and not item.itemType:find('tnt') then
+                table.insert(blocks, {item.itemType, block.health, item.tool})
+            end
+        end
+        table.sort(blocks, function(a, b)
+            return a[2] > b[2]
+        end)
+        return blocks
+    end
+
+    local function getPyramid(size, grid)
+        local positions = {}
+        for h = size, 0, -1 do
+            for w = h, 0, -1 do
+                table.insert(positions, Vector3.new(w, (size - h), ((h + 1) - w)) * grid)
+                table.insert(positions, Vector3.new(w * -1, (size - h), ((h + 1) - w)) * grid)
+                table.insert(positions, Vector3.new(w, (size - h), (h - w) * -1) * grid)
+                table.insert(positions, Vector3.new(w * -1, (size - h), (h - w) * -1) * grid)
+            end
+        end
+        return positions
+    end
+
+    local function isEnemy(player)
+        if not player then return false end
+        local myTeam = lplr:GetAttribute('Team')
+        return player:GetAttribute('Team') ~= myTeam
+    end
 
     local function getProtectedHives()
         local result = {}
@@ -22942,41 +23138,9 @@ run(function()
 	end
 
 	local function checkHand()
-		return isHoldingPickaxe() or isHoldingItem({'axe'})
+		local meta = store.hand.tool and bedwars.ItemMeta[store.hand.tool.Name]
+		return meta ~= nil and meta.breakBlock ~= nil
 	end
-
-    local function getBedPlacerTier(bed)
-        if not bed then return 0 end
-        local userId = bed:GetAttribute('PlacedByUserId')
-        if not userId then return 0 end
-
-        local success, player = pcall(function()
-            return playersService:GetPlayerByUserId(userId)
-        end)
-
-        if success and player then
-            return getAccountTier(player)
-        end
-        return 0
-    end
-
-    local function shouldAimAtBed(bed)
-        if not bed then return false end
-        local tier = getBedPlacerTier(bed)
-        local myTier = getAccountTier(lplr)
-
-        if tier == 99 and myTier <= 4 then
-            return false 
-        end
-
-        if tier == 4 and myTier == 0 then
-            if tick() % 2.3 > 1.1 then
-                return false
-            end
-        end
-
-        return true
-    end
 
     local camera = gameCamera
 
@@ -23001,10 +23165,6 @@ run(function()
             end
 
             if bed:GetAttribute("BedShieldEndTime") and bed:GetAttribute("BedShieldEndTime") > workspace:GetServerTimeNow() then
-                continue
-            end
-
-            if not shouldAimAtBed(bed) then
                 continue
             end
 
@@ -23181,6 +23341,7 @@ run(function()
 	local LastPearlCheck = {}
 	local ActiveHighlights = {}
 	local LastAlarmSoundTick = 0
+	local AlarmSoundTick = 0
 	
 	local function getKitName(kitId)
 		if bedwars.BedwarsKitMeta[kitId] then
@@ -23378,7 +23539,6 @@ run(function()
 		for _, ent in ipairs(entitylib.List) do
 			if not ent.Targetable then continue end
 			if not ent.Player then continue end
-			if getAccountTier(ent.Player) >= 4 and getAccountTier(ent.Player) < 99 and getAccountTier(lplr) == 0 then continue end
 
 
 			local distanceVector = ent.RootPart.Position - bedPosition
@@ -30587,6 +30747,8 @@ run(function()
 					if os.clock() < nextCheck then
 						return
 					end
+					-- 20 checks a second, not every frame
+					nextCheck = os.clock() + 0.05
 					if not entitylib.isAlive then
 						return
 					end
