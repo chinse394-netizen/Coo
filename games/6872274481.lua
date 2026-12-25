@@ -28080,13 +28080,19 @@ run(function()
 					switchItem(tool, 0)
 				end
 
-				local function getFastShots()
+				-- NPCs only get bows, crossbows and headhunters, so gloops, fireballs and the rest are
+				-- saved for players. Matches the end of the name, so rainbow_staff isn't a bow
+				local function isBow(itemType)
+					return itemType:find('bow$') ~= nil or itemType:find('headhunter$') ~= nil
+				end
+
+				local function getFastShots(bowsOnly)
 					local list = {}
 					for _, item in store.inventory.inventory.items do
 						local itemMeta = bedwars.ItemMeta[item.itemType]
 						local src = itemMeta and itemMeta.projectileSource
 						-- Skip pearls, they would teleport you
-						if src and item.tool and not item.itemType:find('pearl') and not (store.keepChickens and item.itemType == 'chicken_deploy') then
+						if src and item.tool and (not bowsOnly or isBow(item.itemType)) and not item.itemType:find('pearl') and not (store.keepChickens and item.itemType == 'chicken_deploy') then
 							-- Ammo is the first matching item we carry. Items with no ammo list (life bow,
 							-- snowballs, fireballs) send nil, exactly like the game does. Sending the item's
 							-- own name (e.g. 'life_bow') as ammo made the server throw the shot out (ghost).
@@ -28485,9 +28491,9 @@ run(function()
 												end)
 												local realHold = math.max(swapTime, pingFit + 0.03)
 												if nextSend - workspace:GetServerTimeNow() > realHold + 0.03 then
-													local shots = getFastShots()
+													local shots = getFastShots(v.NPC)
 													if #shots == 0 then
-														fastReport('No crossbow, bow, fireball, snowball or other projectile in your inventory')
+														fastReport(v.NPC and 'No bow with arrows for this NPC' or 'No crossbow, bow, fireball, snowball or other projectile in your inventory')
 													end
 													-- Take the next item whose reload is over, so a slow crossbow doesn't block a ready snowball
 													local clock = os.clock()
@@ -28709,7 +28715,7 @@ run(function()
 	})
 	FastHits = Killaura:CreateToggle({
 		Name = 'Fast hits',
-		Tooltip = 'Between sword hits, swaps to your crossbow, bow, fireball,\nsnowball, gloop or other projectile, fires it at the target\nand swaps back. Uses each item\'s own reload time.'
+		Tooltip = 'Between sword hits, swaps to your crossbow, bow, fireball,\nsnowball, gloop or other projectile, fires it at the target\nand swaps back. Uses each item\'s own reload time.\nNPCs only get bows, never gloops or fireballs.'
 	})
 	FastSwapDelay = Killaura:CreateSlider({
 		Name = 'Fast hits hold time',
