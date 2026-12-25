@@ -7012,6 +7012,10 @@ run(function()
 										table.insert(IgnoreList, v.Character)
 									end
 								end
+								-- The drawn body of guards and bosses isn't a wall
+								for _, model in collectionService:GetTagged('ClientStatefulEntity') do
+									table.insert(IgnoreList, model)
+								end
 								ArcCheck.FilterDescendantsInstances = IgnoreList
 								Filtered = true
 							end
@@ -28143,6 +28147,22 @@ run(function()
 					return ok and remote or nil
 				end
 
+				-- Parts the game's own shots fly through. The diamond guard you see is one of these: only the
+				-- hidden box inside it gets hit, and its body used to count as a wall and cancel the bow
+				local function isGhostPart(part)
+					return part:IsA('BasePart') and part:GetAttribute('gamecore_GameQueryIgnore') == true
+				end
+
+				local function hitsWall(from, direction)
+					local hit = workspace:Raycast(from, direction, hitRay)
+					for _ = 1, 32 do
+						if not hit or not isGhostPart(hit.Instance) then break end
+						hitRay:AddToFilter(hit.Instance)
+						hit = workspace:Raycast(from, direction, hitRay)
+					end
+					return hit ~= nil
+				end
+
 				-- Follow the shot ourselves and tell the server it hit the moment it reaches the target
 				local function watchShot(id, origin, velocity, gravity, ent, lifetime)
 					local character = ent.Character
@@ -28178,7 +28198,7 @@ run(function()
 								return
 							end
 						end
-						if workspace:Raycast(last, position - last, hitRay) then
+						if hitsWall(last, position - last) then
 							watcher:Disconnect()
 							return
 						end
@@ -28213,8 +28233,11 @@ run(function()
 							table.insert(ignore, other.Character)
 						end
 					end
+					for _, model in collectionService:GetTagged('ClientStatefulEntity') do
+						table.insert(ignore, model)
+					end
 					hitRay.FilterDescendantsInstances = ignore
-					if prediction.IsTrajectoryClear and not prediction.IsTrajectoryClear(shootPosition, aimPosition - shootPosition, gravity, travelTime, hitRay) then
+					if prediction.IsTrajectoryClear and not prediction.IsTrajectoryClear(shootPosition, aimPosition - shootPosition, gravity, travelTime, hitRay, nil, isGhostPart) then
 						fastReport('Wall in the way of the '..shot.item.itemType..' shot')
 						return false
 					end
