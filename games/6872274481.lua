@@ -22322,7 +22322,6 @@ run(function()
     local hp = {gui = nil, fill = nil, block = nil, current = -1, max = -1}
     local targetGlow, bedGlow
     local pathParts = {}
-    local losFilter
     local debugLog = {}
     local MAX_LOG = 200
 
@@ -22332,44 +22331,115 @@ run(function()
         if #debugLog > MAX_LOG then table.remove(debugLog, 1) end
     end
 
-    local function refreshFilter()
-        if not losFilter then
-            losFilter = RaycastParams.new()
-            losFilter.FilterType = Enum.RaycastFilterType.Include
-            losFilter.RespectCanCollide = false
+    -- Which sides of a block you can really hit. Goes cell by cell from your character (not the camera,
+    -- which can look over walls), so one block in the way is always a no
+    local function clearLine(from, to)
+        local a, b = from / 3, to / 3
+        local x, y, z = math.floor(a.X + 0.5), math.floor(a.Y + 0.5), math.floor(a.Z + 0.5)
+        local dx, dy, dz = b.X - a.X, b.Y - a.Y, b.Z - a.Z
+        local sx, sy, sz = dx > 0 and 1 or -1, dy > 0 and 1 or -1, dz > 0 and 1 or -1
+        local stepX, stepY, stepZ = 1 / math.max(math.abs(dx), 0.000001), 1 / math.max(math.abs(dy), 0.000001), 1 / math.max(math.abs(dz), 0.000001)
+        local nextX = (x + sx * 0.5 - a.X) * sx * stepX
+        local nextY = (y + sy * 0.5 - a.Y) * sy * stepY
+        local nextZ = (z + sz * 0.5 - a.Z) * sz * stepZ
+        for _ = 1, 60 do
+            if getPlacedBlock(Vector3.new(x, y, z) * 3) then return false end
+            if nextX > 1 and nextY > 1 and nextZ > 1 then return true end
+            if nextX <= nextY and nextX <= nextZ then
+                x += sx
+                nextX += stepX
+            elseif nextY <= nextZ then
+                y += sy
+                nextY += stepY
+            else
+                z += sz
+                nextZ += stepZ
+            end
         end
-        local list = {}
-        for _, b in store.blocks do
-            if b and b.Parent then table.insert(list, b) end
+        return false
+    end
+
+    -- Points to look for on a side, middle first. The bed gets more so a small gap still counts
+    local function makePoints(offsets)
+        local points = {}
+        for _, x in offsets do
+            for _, y in offsets do
+                table.insert(points, {x, y})
+            end
         end
-        losFilter.FilterDescendantsInstances = list
+        table.sort(points, function(a, b)
+            return a[1] * a[1] + a[2] * a[2] < b[1] * b[1] + b[2] * b[2]
+        end)
+        return points
+    end
+    local fewPoints = makePoints({0, 1.2, -1.2})
+    local manyPoints = makePoints({0, 0.45, -0.45, 0.95, -0.95, 1.45, -1.45})
+    -- Sides the server just refused, so the next hit tries another one
+    local refused = {}
+
+    local function sideKey(cell, normal)
+        return cell.X..','..cell.Y..','..cell.Z..','..normal.X..','..normal.Y..','..normal.Z
+    end
+
+    -- Every open side of this spot in reach, best first. Empty means it's behind something
+    local function getOpenSides(cell, points)
+        local found = {}
+        if not entitylib.isAlive then return found end
+        local root = entitylib.character.RootPart.Position
+        local head = entitylib.character.Head and entitylib.character.Head.Position or root
+        if (cell - root).Magnitude > RangeSetting.Value then return found end
+        for _, side in sides do
+            local normal = side.Unit
+            if getPlacedBlock(cell + side) then continue end
+            for _, eye in {head, root} do
+                -- Has to face you
+                if (eye - (cell + normal * 1.5)):Dot(normal) <= 0 then continue end
+                local across = normal.Y ~= 0 and Vector3.new(1, 0, 0) or Vector3.new(0, 1, 0)
+                local along = normal:Cross(across)
+                local open = false
+                for _, corner in points or fewPoints do
+                    if clearLine(eye, cell + normal * 1.55 + across * corner[1] + along * corner[2]) then
+                        open = true
+                        break
+                    end
+                end
+                if open then
+                    table.insert(found, {
+                        Cell = cell,
+                        Normal = normal,
+                        Angle = (eye - cell).Unit:Dot(normal),
+                        Refused = tick() < (refused[sideKey(cell, normal)] or 0)
+                    })
+                    break
+                end
+            end
+        end
+        table.sort(found, function(a, b)
+            if a.Refused ~= b.Refused then
+                return b.Refused
+            end
+            return a.Angle > b.Angle
+        end)
+        return found
     end
 
     local function isVisible(worldPos)
-        local eye = gameCamera.CFrame.Position
-        for _, off in {
-            Vector3.zero,
-            Vector3.new(1.35, 0, 0), Vector3.new(-1.35, 0, 0),
-            Vector3.new(0, 1.35, 0), Vector3.new(0, -1.35, 0),
-            Vector3.new(0, 0, 1.35), Vector3.new(0, 0, -1.35)
-        } do
-            local probe = worldPos + off
-            local ray = probe - eye
-            local hit = workspace:Raycast(eye, ray, losFilter)
-            if not hit then return true end
-            if (hit.Position - eye).Magnitude >= ray.Magnitude - 1.5 then return true end
-            if hit.Instance and (hit.Instance.Position - worldPos).Magnitude < 2.5 then return true end
-        end
-        return false
+        local side = getOpenSides(worldPos)[1]
+        return side ~= nil and not side.Refused
     end
 
-    local function isBedVisible(bed)
+    -- A bed fills 2 spots and often only one is dug out, so check both
+    local function getBedSide(bed)
         local handler = bedwars.BlockController:getHandlerRegistry():getHandler(bed.Name)
-        local positions = handler and handler:getContainedPositions(bed) or {bed.Position / 3}
+        local positions = handler and handler:getContainedPositions(bed) or {bedwars.BlockController:getBlockPosition(bed.Position)}
+        local best
         for _, gridPos in positions do
-            if isVisible(gridPos * 3) then return true end
+            local side = getOpenSides(gridPos * 3, manyPoints)[1]
+            if side and (not best or (best.Refused and not side.Refused) or (best.Refused == side.Refused and side.Angle > best.Angle)) then
+                best = side
+            end
         end
-        return false
+        return best
     end
 
     local function eligible(block)
@@ -22481,10 +22551,13 @@ run(function()
         end
     end
 
-    local function strike(block)
+    -- side is the exact open side to hit. Nothing gets hit without one, so never through a wall
+    local function strike(block, side)
+        side = side or getOpenSides(roundPos(block.Position))[1]
+        if not side then return false end
         if lplr:GetAttribute('DenyBlockBreak') or not entitylib.isAlive or InfiniteFly.Enabled then return false end
 
-        local gridPos = bedwars.BlockController:getBlockPosition(block.Position)
+        local gridPos = bedwars.BlockController:getBlockPosition(side.Cell)
         equipFor(block)
 
         local curHP = readHP(block, gridPos)
@@ -22497,25 +22570,16 @@ run(function()
             hp.max = maxHP
         end
 
-        local dir = entitylib.character.RootPart.Position - block.Position
-        local ax, ay, az = math.abs(dir.X), math.abs(dir.Y), math.abs(dir.Z)
-        local hitNormal
-        if ay >= ax and ay >= az then
-            hitNormal = Vector3.new(0, dir.Y > 0 and 1 or -1, 0)
-        elseif ax >= az then
-            hitNormal = Vector3.new(dir.X > 0 and 1 or -1, 0, 0)
-        else
-            hitNormal = Vector3.new(0, 0, dir.Z > 0 and 1 or -1)
-        end
-
+        local hitNormal = side.Normal
         bedwars.ClientDamageBlock:Get('DamageBlock'):CallServerAsync({
             blockRef = {blockPosition = gridPos},
-            hitPosition = block.Position + hitNormal * 1.5,
+            hitPosition = side.Cell + hitNormal * 1.5,
             hitNormal = hitNormal
         }):andThen(function(result)
             if not result then return end
             if result == 'cancelled' then
-                store.damageBlockFail = tick() + 0.3
+                -- Try a different side next
+                refused[sideKey(side.Cell, side.Normal)] = tick() + 1
                 return
             end
 
@@ -22556,6 +22620,7 @@ run(function()
 
         for _, cp in contained do
             local anchor = cp * 3
+            local reach = RangeSetting.Value + 3
             local seen = {}
             local frontier = {{0, anchor}}
             local costs = {}
@@ -22577,7 +22642,7 @@ run(function()
                     local nb
                     local h, nc
                     local np = pick[2] + dir
-                    if seen[np] then continue end
+                    if seen[np] or (np - origin).Magnitude > reach then continue end
                     nb = getPlacedBlock(np)
                     if not nb or nb:GetAttribute('NoBreak') or nb == bed then
                         if not nb then exposed = true end
@@ -22604,6 +22669,8 @@ run(function()
                         best.cost = pick[1]
                         best.route = route
                         best.anchor = anchor
+                        -- Cheapest ones come first, so nothing after this can beat it
+                        break
                     end
                 end
             end
@@ -22731,7 +22798,7 @@ run(function()
                 local lastBedVis = false
 
                 repeat
-                    local origin, bestBed, bestDist, bedVis, freshEntry, freshRoute, freshAnchor, freshCost, useStored
+                    local origin, bestBed, bestDist, bedSide, bedVis, freshEntry, freshRoute, freshAnchor, freshCost, useStored
                     if not KingDraco.Enabled then break end
                     if not entitylib.isAlive then
                         clearPath()
@@ -22746,7 +22813,6 @@ run(function()
                     end
 
                     origin = entitylib.character.RootPart.Position
-                    refreshFilter()
 
                     bestBed, bestDist = nil, math.huge
                     for _, b in beds do
@@ -22785,8 +22851,8 @@ run(function()
                                     end
                                 end
                                 for _, ore in baseOres do
-                                    if (ore.Position - origin).Magnitude < RangeSetting.Value and bedwars.BlockController:isBlockBreakable({blockPosition = ore.Position / 3}, lplr) then
-                                        bedwars.breakBlock(ore, EffectsOn.Enabled, Anim.Enabled, nil, false)
+                                    if (ore.Position - origin).Magnitude < RangeSetting.Value and bedwars.BlockController:isBlockBreakable({blockPosition = ore.Position / 3}, lplr) and isVisible(roundPos(ore.Position)) then
+                                        strike(ore)
                                         if DebugMode and DebugMode.Enabled then dbg('[KD] break base ore') end
                                         task.wait(QuickBreak.Enabled and 0 or SpeedSetting.Value)
                                         break
@@ -22801,37 +22867,28 @@ run(function()
 
                     bedGlow.Adornee = bestBed
 
-                    bedVis = isBedVisible(bestBed)
+                    bedSide = getBedSide(bestBed)
+                    bedVis = bedSide ~= nil
                     if bedVis and not lastBedVis then
-                        store.damageBlockFail = 0
+                        table.clear(refused)
+                        bedSide.Refused = false
                     end
                     lastBedVis = bedVis
                     if DebugMode and DebugMode.Enabled then
                         local dist = (bestBed.Position - origin).Magnitude
-                        dbg('[KD] bed=' .. bestBed.Name .. ' dist=' .. math.floor(dist) .. ' visible=' .. tostring(bedVis) .. ' failCD=' .. tostring(store.damageBlockFail > tick()))
+                        dbg('[KD] bed=' .. bestBed.Name .. ' dist=' .. math.floor(dist) .. ' visible=' .. tostring(bedVis) .. ' failCD=' .. tostring(bedSide and bedSide.Refused or false))
                     end
 
-                    if bedVis and store.damageBlockFail <= tick() then
+                    if bedVis and (not bedSide.Refused or not BreakerFallback.Enabled) then
                         store._routePositions = nil
                         store._routeAnchor = nil
                         store._lockedDefenseBlock = nil
                         targetGlow.Adornee = bestBed
                         if PathOverlay.Enabled then clearPath() end
-                        strike(bestBed)
+                        strike(bestBed, bedSide)
                         if DebugMode and DebugMode.Enabled then dbg('[KD] strike bed (visible)') end
                         task.wait(QuickBreak.Enabled and 0 or 0.25)
                         continue
-                    end
-
-                    if BreakerFallback and BreakerFallback.Enabled and bedVis then
-                        if not ItemLimit.Enabled or (store.hand.tool and bedwars.ItemMeta[store.hand.tool.Name] and bedwars.ItemMeta[store.hand.tool.Name].breakBlock) then
-                            targetGlow.Adornee = bestBed
-                            if PathOverlay.Enabled then clearPath() end
-                            bedwars.breakBlock(bestBed, EffectsOn.Enabled, Anim.Enabled, nil, ToolSwitch.Enabled)
-                            if DebugMode and DebugMode.Enabled then dbg('[KD] breaker bed') end
-                            task.wait(QuickBreak.Enabled and 0 or 0.25)
-                            continue
-                        end
                     end
 
                     if store._routePositions then
@@ -22895,7 +22952,7 @@ run(function()
                             targetGlow.Adornee = hitBlock
                             if PathOverlay.Enabled then drawPath(store._routePositions, hitPos, store._routeAnchor) end
                             equipFor(hitBlock)
-                            strike(hitBlock)
+                            strike(hitBlock, getOpenSides(hitPos)[1])
                             if DebugMode and DebugMode.Enabled then dbg('[KD] strike stored route (' .. hitBlock.Name .. ')') end
                             task.wait(QuickBreak.Enabled and 0 or SpeedSetting.Value)
                             continue
@@ -22914,14 +22971,14 @@ run(function()
                             targetGlow.Adornee = entryBlock
                             if PathOverlay.Enabled then drawPath(freshRoute, freshEntry, freshAnchor) end
                             equipFor(entryBlock)
-                            strike(entryBlock)
+                            strike(entryBlock, getOpenSides(freshEntry)[1])
                             if DebugMode and DebugMode.Enabled then dbg('[KD] strike fresh route (' .. entryBlock.Name .. ')') end
                             task.wait(QuickBreak.Enabled and 0 or SpeedSetting.Value)
                             continue
                         end
                     elseif bedVis then
                         targetGlow.Adornee = bestBed
-                        strike(bestBed)
+                        strike(bestBed, bedSide)
                         if DebugMode and DebugMode.Enabled then dbg('[KD] strike bed (no defense found)') end
                         task.wait(QuickBreak.Enabled and 0 or 0.25)
                         continue
@@ -22945,8 +23002,8 @@ run(function()
                                     end
                                 end
                                 for _, ore in baseOres do
-                                    if (ore.Position - origin).Magnitude < RangeSetting.Value and bedwars.BlockController:isBlockBreakable({blockPosition = ore.Position / 3}, lplr) then
-                                        bedwars.breakBlock(ore, EffectsOn.Enabled, Anim.Enabled, nil, false)
+                                    if (ore.Position - origin).Magnitude < RangeSetting.Value and bedwars.BlockController:isBlockBreakable({blockPosition = ore.Position / 3}, lplr) and isVisible(roundPos(ore.Position)) then
+                                        strike(ore)
                                         if DebugMode and DebugMode.Enabled then dbg('[KD] break base ore') end
                                         task.wait(QuickBreak.Enabled and 0 or SpeedSetting.Value)
                                         break
@@ -23016,7 +23073,7 @@ run(function()
     BreakerFallback = KingDraco:CreateToggle({
         Name = 'Breaker',
         Default = true,
-        Tooltip = 'When server cancels bed strike, use Breaker to pathfind through defense. Uses Auto tool and Limit to items'
+        Tooltip = 'If the server refuses every open side of the bed, digs a block you can reach instead of only retrying. Never breaks through walls'
     })
     DebugMode = KingDraco:CreateToggle({
         Name = 'Debug',
