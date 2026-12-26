@@ -31669,3 +31669,379 @@ run(function()
 		Tooltip = 'The server only takes about 300 attacks a minute (5 a second) before it flags you.\nHigher farms faster but risks a kick.'
 	})
 end)
+
+run(function()
+	-- Watches everyone else in the match and tells you who looks like they are cheating
+	local CheatDetector
+	local TeamAlert
+	local SaveProof
+	local Webhook
+	local request = request or http_request or (syn and syn.request)
+	local watched = {}
+	local report = {}
+	local reportPath
+	local banner
+	local groundRay = RaycastParams.new()
+	groundRay.FilterType = Enum.RaycastFilterType.Exclude
+
+	-- max: the most points one kind of clue can give, so weak clues can't call someone a cheater alone
+	local clues = {
+		range = {name = 'Range', max = 7},
+		wall = {name = 'Hits through walls', max = 6},
+		rate = {name = 'Perfect hit speed', max = 6},
+		multi = {name = 'Hits many people at once', max = 5},
+		swap = {name = 'Fast hits', max = 5},
+		fly = {name = 'Floating', max = 4},
+		speed = {name = 'Speed', max = 4},
+		behind = {name = 'Hits without looking', max = 2}
+	}
+	local moveBoosts = {'InflatedBalloons', 'IsInVehicle', 'FlyingCarpetPilot', 'FlyingCloudPilot', 'ElektraDashing', 'Teleporting', 'SpeedBoost', 'SpeedPieBuff', 'ItemSpeedBoost', 'CloakUpgradeSpeedBoost', 'SpiritSpeedBuffApplied'}
+
+	local function getData(plr)
+		local data = watched[plr]
+		if not data then
+			data = {Trail = {}, Clues = {}, Hits = {}, Victims = {}, Level = 0, LastHit = 0}
+			watched[plr] = data
+		end
+		return data
+	end
+
+	local function isTeammate(plr)
+		local team = lplr:GetAttribute('Team')
+		return team ~= nil and plr:GetAttribute('Team') == team
+	end
+
+	local function hasBoost(plr, char)
+		for _, name in moveBoosts do
+			for _, object in {plr, char} do
+				local value = object:GetAttribute(name)
+				if value and value ~= 0 and value ~= '' then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	local function save()
+		if not SaveProof.Enabled or not writefile then return end
+		pcall(function()
+			if not isfolder('Coo/cheaters') then
+				makefolder('Coo/cheaters')
+			end
+			reportPath = reportPath or 'Coo/cheaters/'..os.date('%Y-%m-%d %H-%M-%S')..'.txt'
+			writefile(reportPath, table.concat(report, '\n'))
+		end)
+	end
+
+	local function send(text)
+		local link = Webhook.Value
+		if not request or not link:match('^https://[%w%.]*discord%.com/api/webhooks/') then return end
+		task.spawn(pcall, request, {
+			Url = link,
+			Method = 'POST',
+			Headers = {['Content-Type'] = 'application/json'},
+			Body = httpService:JSONEncode({content = text:sub(1, 1900), allowed_mentions = {parse = {}}})
+		})
+	end
+
+	local function showBanner(text)
+		if banner then
+			banner:Destroy()
+		end
+		local label = Instance.new('TextLabel')
+		label.Size = UDim2.new(1, 0, 0, 60)
+		label.Position = UDim2.fromScale(0, 0.2)
+		label.BackgroundColor3 = Color3.fromRGB(150, 0, 0)
+		label.BackgroundTransparency = 0.3
+		label.TextColor3 = Color3.new(1, 1, 1)
+		label.TextSize = 24
+		label.Font = Enum.Font.GothamBold
+		label.Text = text
+		label.Parent = vape.gui
+		banner = label
+		local sound = Instance.new('Sound')
+		sound.SoundId = 'rbxasset://sounds/electronicpingshort.wav'
+		sound.Volume = 2
+		sound.Parent = label
+		sound:Play()
+		task.delay(8, function()
+			label:Destroy()
+			if banner == label then
+				banner = nil
+			end
+		end)
+	end
+
+	local function addClue(plr, kind, points, text)
+		local data = getData(plr)
+		local now = os.clock()
+		table.insert(data.Clues, {Time = now, Kind = kind, Points = points})
+		if #report < 3000 then
+			table.insert(report, os.date('%H:%M:%S')..'  '..plr.DisplayName..' (@'..plr.Name..')  '..clues[kind].name..': '..text)
+		end
+
+		-- Clues older than 90 seconds don't count anymore
+		local totals = {}
+		for i = #data.Clues, 1, -1 do
+			local clue = data.Clues[i]
+			if now - clue.Time > 90 then
+				table.remove(data.Clues, i)
+			else
+				totals[clue.Kind] = (totals[clue.Kind] or 0) + clue.Points
+			end
+		end
+		local score, reasons = 0, {}
+		for name, total in totals do
+			score += math.min(total, clues[name].max)
+			table.insert(reasons, clues[name].name)
+		end
+		table.sort(reasons)
+
+		local level = score >= 6 and 2 or score >= 3 and 1 or 0
+		if level <= data.Level then return end
+		data.Level = level
+		local mate = isTeammate(plr)
+		local message = plr.DisplayName..' (@'..plr.Name..') '..(level == 2 and 'is very likely cheating' or 'might be cheating')..': '..table.concat(reasons, ', ')
+		if mate then
+			message = 'YOUR TEAMMATE '..message
+		end
+		table.insert(report, os.date('%H:%M:%S')..'  >>> '..message)
+		notif('CheatDetector', message, 12, level == 2 and 'alert' or 'warning')
+		if mate and TeamAlert.Enabled then
+			showBanner(message)
+		end
+		save()
+		send(message..'\nLast clue: '..text)
+	end
+
+	local function getRecent(plr, from)
+		local list = {}
+		local data = watched[plr]
+		for _, point in data and data.Trail or {} do
+			if point.Time >= from then
+				table.insert(list, point)
+			end
+		end
+		return list
+	end
+
+	local function isBlocked(from, to)
+		local delta = to - from
+		local length = delta.Magnitude
+		for distance = 1.5, length - 1.5, 0.75 do
+			if getPlacedBlock(from + delta.Unit * distance) then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Runs a moment after the hit, so someone who just teleported in has time to show up in the right place
+	local function judgeHit(attacker, victim, hitTime, weapon)
+		if not CheatDetector.Enabled then return end
+		local mine, theirs = getRecent(attacker, hitTime - 0.4), getRecent(victim, hitTime - 0.4)
+		if #mine < 6 or #theirs < 6 then return end
+
+		-- The closest they could have been, which gives lag the benefit of the doubt
+		local gap, looked, clear = math.huge, false, false
+		for _, a in mine do
+			for _, b in theirs do
+				local delta = b.Position - a.Position
+				gap = math.min(gap, delta.Magnitude)
+				local flat = delta * Vector3.new(1, 0, 1)
+				if flat.Magnitude < 5 or a.Look:Dot(flat.Unit) > -0.35 then
+					looked = true
+				end
+			end
+		end
+		local reach = tonumber(weapon.sword.attackRange) or 14.4
+		if gap > reach + 3 then
+			addClue(attacker, 'range', gap > reach + 5 and 3 or 2, string.format('hit %s from %.1f studs, normal is %.1f', victim.Name, gap, reach))
+		end
+		if not looked then
+			addClue(attacker, 'behind', 0.5, 'hit '..victim.Name..' while facing away')
+		end
+
+		local up = Vector3.new(0, 1.5, 0)
+		for _, index in {1, math.ceil(#mine / 2), #mine} do
+			local a, b = mine[index], theirs[math.min(index, #theirs)]
+			if not isBlocked(a.Position, b.Position) or not isBlocked(a.Position + up, b.Position + up) then
+				clear = true
+				break
+			end
+		end
+		if not clear then
+			addClue(attacker, 'wall', 1.5, 'hit '..victim.Name..' with blocks in the way')
+		end
+	end
+
+	local function onDamage(event)
+		-- 0 is a sword hit
+		if event.damageType ~= 0 or not event.fromEntity or not event.entityInstance then return end
+		local attacker = playersService:GetPlayerFromCharacter(event.fromEntity)
+		local victim = playersService:GetPlayerFromCharacter(event.entityInstance)
+		if not victim then return end
+		local now = os.clock()
+		getData(victim).LastHit = now
+		if not attacker or attacker == lplr or attacker == victim then return end
+		local data = getData(attacker)
+		local weapon = data.Sword
+		if not weapon then return end
+		task.delay(0.3, judgeHit, attacker, victim, now, weapon)
+
+		-- One swing can hit a few people, so hits at the same moment count as one
+		local last = data.Hits[#data.Hits]
+		if last and now - last < 0.1 then return end
+		table.insert(data.Hits, now)
+		while data.Hits[1] and now - data.Hits[1] > 10 do
+			table.remove(data.Hits, 1)
+		end
+		local most = 10 / math.max((tonumber(weapon.sword.attackSpeed) or 0.3) - 0.017, 0.15)
+		if #data.Hits >= most * 0.93 then
+			addClue(attacker, 'rate', 3, #data.Hits..' hits in 10 seconds, the most possible is about '..math.floor(most))
+			table.clear(data.Hits)
+		end
+
+		data.Victims[victim] = now
+		local count = 0
+		for other, time in data.Victims do
+			if now - time > 1 then
+				data.Victims[other] = nil
+			else
+				count += 1
+			end
+		end
+		if count >= 3 then
+			addClue(attacker, 'multi', 2, 'hit '..count..' different people in 1 second')
+			table.clear(data.Victims)
+		end
+
+		-- Hit, took out a bow, went back to the sword and hit again, all faster than a hand can
+		if data.QuickSwap and now - data.QuickSwap < 0.6 then
+			data.QuickSwap = nil
+			addClue(attacker, 'swap', 1, 'swapped to a bow and back between sword hits')
+		end
+	end
+
+	local function watchHand(data, char, now)
+		local hand = char:FindFirstChild('PublicHandInvItem') or char:FindFirstChild('HandInvItem')
+		local tool = hand and hand.Value
+		local name = tool and tool.Name
+		if name == data.Hand then return end
+		data.Hand = name
+		local meta = name and bedwars.ItemMeta[name]
+		if meta and meta.sword then
+			data.Sword = meta
+			if data.BowAt and now - data.BowAt < 0.25 then
+				data.QuickSwap = now
+			end
+			data.BowAt = nil
+		elseif meta and meta.projectileSource then
+			data.BowAt = data.Hits[1] and now - data.Hits[#data.Hits] < 0.4 and now or nil
+		else
+			data.BowAt = nil
+		end
+	end
+
+	local function watchMovement(plr, data, char, humanoid, root, now)
+		if hasBoost(plr, char) or humanoid.SeatPart or root.Anchored or now - data.LastHit < 2 then
+			data.AirSince, data.FastSince = nil, nil
+			return
+		end
+		local velocity = root.AssemblyLinearVelocity
+		groundRay.FilterDescendantsInstances = {char, gameCamera}
+		if velocity.Y > -6 and not workspace:Raycast(root.Position, Vector3.new(0, -14, 0), groundRay) then
+			data.AirSince = data.AirSince or now
+			if now - data.AirSince > 3 then
+				data.AirSince = nil
+				addClue(plr, 'fly', 2, 'stayed in the air for 3 seconds')
+			end
+		else
+			data.AirSince = nil
+		end
+
+		local old = data.FastSince
+		if not old then
+			data.FastSince = {Time = now, Position = root.Position}
+		elseif now - old.Time >= 2 then
+			local speed = ((root.Position - old.Position) * Vector3.new(1, 0, 1)).Magnitude / (now - old.Time)
+			-- Past 90 is a teleport or a respawn, not running
+			if speed > 42 and speed < 90 then
+				addClue(plr, 'speed', 1.5, string.format('moved at %.0f studs a second for 2 seconds', speed))
+			end
+			data.FastSince = {Time = now, Position = root.Position}
+		end
+	end
+
+	CheatDetector = vape.Categories.Utility:CreateModule({
+		Name = 'CheatDetector',
+		Function = function(callback)
+			if callback then
+				CheatDetector:Clean(vapeEvents.EntityDamageEvent.Event:Connect(onDamage))
+				CheatDetector:Clean(playersService.PlayerRemoving:Connect(function(plr)
+					watched[plr] = nil
+				end))
+				local nextTrail, nextMove = 0, 0
+				CheatDetector:Clean(runService.Heartbeat:Connect(function()
+					local now = os.clock()
+					local doTrail, doMove = now >= nextTrail, now >= nextMove
+					if doTrail then
+						nextTrail = now + 0.05
+					end
+					if doMove then
+						nextMove = now + 0.25
+					end
+					for _, plr in playersService:GetPlayers() do
+						local char = plr.Character
+						local root = char and char.PrimaryPart
+						local humanoid = root and char:FindFirstChildOfClass('Humanoid')
+						local data = getData(plr)
+						if not humanoid or humanoid.Health <= 0 then
+							table.clear(data.Trail)
+							data.AirSince, data.FastSince = nil, nil
+							continue
+						end
+						if doTrail then
+							table.insert(data.Trail, {Time = now, Position = root.Position, Look = root.CFrame.LookVector})
+							if #data.Trail > 18 then
+								table.remove(data.Trail, 1)
+							end
+						end
+						if plr ~= lplr then
+							watchHand(data, char, now)
+							if doMove and store.matchState == 1 then
+								watchMovement(plr, data, char, humanoid, root, now)
+							end
+						end
+					end
+				end))
+			else
+				save()
+				table.clear(watched)
+				table.clear(report)
+				reportPath = nil
+				if banner then
+					banner:Destroy()
+					banner = nil
+				end
+			end
+		end,
+		Tooltip = 'Watches everyone and warns you when someone looks like they are cheating.\nLag can fool it, so check before you report anyone.'
+	})
+	TeamAlert = CheatDetector:CreateToggle({
+		Name = 'Teammate critical alert',
+		Default = true,
+		Tooltip = 'Big red warning with a sound when it is someone on your team'
+	})
+	SaveProof = CheatDetector:CreateToggle({
+		Name = 'Save proof',
+		Default = true,
+		Tooltip = 'Saves every clue to a text file in Coo/cheaters'
+	})
+	Webhook = CheatDetector:CreateTextBox({
+		Name = 'Discord webhook',
+		Placeholder = 'Webhook link (optional)',
+		Tooltip = 'Sends each alert to your own Discord channel. Keep this link private.'
+	})
+end)
