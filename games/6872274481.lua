@@ -501,9 +501,12 @@ local sortmethods = {
 	Angle = function(a, b)
 		local selfrootpos = entitylib.character.RootPart.Position
 		local localfacing = entitylib.character.RootPart.CFrame.LookVector * Vector3.new(1, 0, 1)
-		local angle = math.acos(localfacing:Dot(((a.Entity.RootPart.Position - selfrootpos) * Vector3.new(1, 0, 1)).Unit))
-		local angle2 = math.acos(localfacing:Dot(((b.Entity.RootPart.Position - selfrootpos) * Vector3.new(1, 0, 1)).Unit))
-		return angle < angle2
+		-- Facing someone exactly can round to just over 1, and acos of that is not a number, which broke the sort
+		local function getAngle(entity)
+			local flat = (entity.RootPart.Position - selfrootpos) * Vector3.new(1, 0, 1)
+			return flat.Magnitude > 0.01 and math.acos(math.clamp(localfacing:Dot(flat.Unit), -1, 1)) or 0
+		end
+		return getAngle(a.Entity) < getAngle(b.Entity)
 	end
 }
 -- Real movement speed of every entity, measured from its position each frame. Replicated
@@ -28864,15 +28867,23 @@ run(function()
 						store.KillauraTarget = nil
 						local root = entitylib.isAlive and entitylib.character and entitylib.character.RootPart
 						if sword and root then
-							local plrs = entitylib.AllPosition({
-								Range = SwingRange.Value,
-								Wallcheck = Targets.Walls.Enabled or nil,
-								Part = 'RootPart',
-								Players = Targets.Players.Enabled,
-								NPCs = Targets.NPCs.Enabled,
-								Limit = MaxTargets.Value,
-								Sort = sortmethods[Sort.Value]
-							})
+							local function findTargets(range)
+								return entitylib.AllPosition({
+									Range = range,
+									Wallcheck = Targets.Walls.Enabled or nil,
+									Part = 'RootPart',
+									Players = Targets.Players.Enabled,
+									NPCs = Targets.NPCs.Enabled,
+									Limit = MaxTargets.Value,
+									Sort = sortmethods[Sort.Value]
+								})
+							end
+							-- People we can really hit come first. Before, someone far away but closer to your aim
+							-- took the only target spot, and the one next to you never got hit
+							local plrs = findTargets(math.min(AttackRange.Value, SwingRange.Value))
+							if #plrs == 0 and SwingRange.Value > AttackRange.Value then
+								plrs = findTargets(SwingRange.Value)
+							end
 
 							if #plrs > 0 and not isFuryPotionInUse() then
 								local handItem = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
@@ -32053,7 +32064,8 @@ run(function()
 			elseif not playing then
 				stopClip()
 			end
-		elseif wanted and clipFails < 3 then
+		elseif wanted and clipFails < 3 and not store.KillauraTarget then
+			-- Starting a video can freeze the game for a moment, so never do it in the middle of a fight
 			task.spawn(startClip)
 		elseif not playing then
 			-- Never ask in the middle of a match
