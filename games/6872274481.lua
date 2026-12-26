@@ -31964,6 +31964,8 @@ run(function()
 		if not CheatDetector.Enabled then return end
 		local mine, theirs = getRecent(attacker, hitTime - 0.4), getRecent(victim, hitTime - 0.4)
 		if #mine < 6 or #theirs < 6 then return end
+		-- Need to know where both were before the hit. After a kill they show up at their spawn, far away
+		if mine[3].Time > hitTime or theirs[3].Time > hitTime then return end
 
 		-- The closest they could have been, which gives lag the benefit of the doubt
 		local gap, looked, clear = math.huge, false, false
@@ -31988,6 +31990,8 @@ run(function()
 				end
 			end
 		end
+		-- No sword reaches this far, so it's a kit ability or a teleport
+		if gap > 40 then return end
 		local data = getData(attacker)
 		local reach = tonumber(weapon.sword.attackRange) or 14.4
 		local range = average(distances)
@@ -32426,7 +32430,6 @@ run(function()
 							end
 						end
 						if not humanoid or humanoid.Health <= 0 then
-							table.clear(data.Trail)
 							data.AirSince, data.FastSince = nil, nil
 							continue
 						end
