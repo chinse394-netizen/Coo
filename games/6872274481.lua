@@ -31975,27 +31975,22 @@ run(function()
 		table.insert(report, os.date('%H:%M:%S')..'  ['..text..']')
 	end
 
-	-- Puts the video straight on your computer. This is what Roblox's own save button uses, and normal
-	-- scripts can't call it, so it needs an executor that has setthreadidentity
-	local function saveToDisk(clip)
+	-- Roblox keeps the video in its temp folder until it closes. 'Save Clips.command' copies it out from there
+	local function logFile(clip)
 		local old = getthreadidentity and getthreadidentity()
 		if setthreadidentity then
 			pcall(setthreadidentity, 8)
 		end
-		local hasPath, path = pcall(function()
+		local ok, path = pcall(function()
 			return clip.Video.FilePath
-		end)
-		local ok, problem = pcall(function()
-			captureService:SaveVideoCaptureToExternalStorage(clip.Video)
 		end)
 		if setthreadidentity and old then
 			pcall(setthreadidentity, old)
 		end
-		logClip('video '..clip.Number..(ok and ' sent to your computer' or ' could not go to your computer: '..tostring(problem))..', file: '..(hasPath and tostring(path) or 'unknown'))
-		return ok
+		logClip('video '..clip.Number..' file: '..(ok and tostring(path) or 'unknown'))
 	end
 
-	-- For clips that couldn't go straight to the computer. Roblox asks before it keeps those, so ask one time
+	-- Roblox asks before it keeps a video in Captures, so save them all up and ask one time
 	local function offerClips()
 		if #clips == 0 then return end
 		local list = clips
@@ -32044,16 +32039,9 @@ run(function()
 		local ok, started = pcall(function()
 			return captureService:StartVideoCaptureAsync(function(result, video)
 				logClip('video '..clip.Number..' ended after '..math.floor(os.clock() - clip.Started)..'s: '..tostring(result))
-				local onDisk = false
 				if video then
 					clip.Video = video
-					onDisk = saveToDisk(clip)
-					if onDisk then
-						notif('CheatDetector', 'Clip '..clip.Number..' was sent to your computer', 5)
-					end
-				end
-				save()
-				if video and not onDisk then
+					logFile(clip)
 					table.insert(clips, clip)
 					-- 60 clips is half an hour. Drop the oldest one that has nothing in it
 					if #clips > 60 then
@@ -32067,6 +32055,7 @@ run(function()
 						table.remove(clips, oldest)
 					end
 				end
+				save()
 				if currentClip == clip then
 					currentClip = nil
 				end
