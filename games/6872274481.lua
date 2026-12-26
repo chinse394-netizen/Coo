@@ -31691,6 +31691,10 @@ run(function()
 	local clipFails = 0
 	local currentClip
 	local stopWanted = false
+	local recordUntil = 0
+	local SpyCam
+	local spyTarget
+	local spyUntil = 0
 	local BedNuke
 	local beds = {}
 	local blockChanges = {}
@@ -31934,6 +31938,14 @@ run(function()
 		local level = score >= 6 and 2 or score >= 3 and 1 or 0
 		if level <= data.Level then return end
 		data.Level = level
+		-- Film what they do next, and look at them if the spy camera is on
+		recordUntil = now + 20
+		if spyTarget ~= plr then
+			spyUntil = 0
+			data.SpiedAt = 0
+		else
+			spyUntil = now + 20
+		end
 		local mate = isTeammate(plr)
 		local message = plr.DisplayName..' (@'..plr.Name..') '..(level == 2 and 'is very likely cheating' or 'might be cheating')..': '..table.concat(reasons, ', ')
 		if mate then
@@ -31992,7 +32004,7 @@ run(function()
 		stopWanted = false
 		local ok, started = pcall(function()
 			return captureService:StartVideoCaptureAsync(function(_, video)
-				if video and (WholeMatch.Enabled or clip.Flagged) then
+				if video then
 					clip.Video = video
 					table.insert(clips, clip)
 					-- 60 clips is half an hour. Drop the oldest one that has nothing in it
@@ -32031,18 +32043,20 @@ run(function()
 	end
 
 	local function updateRecorder(now)
-		local wanted = RecordVideo.Enabled and store.matchState == 1
+		local playing = RecordVideo.Enabled and store.matchState == 1
+		local wanted = playing and (WholeMatch.Enabled or SpyCam.Enabled or now < recordUntil)
 		if currentClip then
 			if now - currentClip.Started > 45 then
 				-- Roblox never told us it finished
 				currentClip = nil
 				stopWanted = false
-			elseif not wanted then
+			elseif not playing then
 				stopClip()
 			end
 		elseif wanted and clipFails < 3 then
 			task.spawn(startClip)
-		elseif not wanted then
+		elseif not playing then
+			-- Never ask in the middle of a match
 			offerClips()
 		end
 	end
@@ -32628,12 +32642,12 @@ run(function()
 	RecordVideo = CheatDetector:CreateToggle({
 		Name = 'Record video',
 		Default = true,
-		Tooltip = 'Records your screen with the Roblox recorder and asks to save it when the match ends.\nRoblox mutes voice chat while it records.'
+		Tooltip = 'Records your screen while SpyCam is on and right after someone gets flagged.\nAsks to save it when the match ends. Roblox mutes voice chat while it records.'
 	})
 	WholeMatch = CheatDetector:CreateToggle({
-		Name = 'Keep whole match',
-		Default = true,
-		Tooltip = 'On: keeps every 30 second clip.\nOff: only keeps clips where someone did something sus.'
+		Name = 'Record whole match',
+		Default = false,
+		Tooltip = 'Records the entire match. This can lag.'
 	})
 	SaveProof = CheatDetector:CreateToggle({
 		Name = 'Save proof',
@@ -32644,5 +32658,118 @@ run(function()
 		Name = 'Discord webhook',
 		Placeholder = 'Webhook link (optional)',
 		Tooltip = 'Sends each alert to your own Discord channel. Keep this link private.'
+	})
+
+	local SpySeconds
+	local SpyTeam
+	local SpyStop
+	local spyLabel
+	local spyRay = RaycastParams.new()
+	spyRay.FilterType = Enum.RaycastFilterType.Exclude
+
+	local function getSpyParts(plr)
+		local char = plr and plr.Parent and plr.Character
+		local root = char and char.PrimaryPart
+		local humanoid = root and char:FindFirstChildOfClass('Humanoid')
+		if humanoid and humanoid.Health > 0 then
+			return root, char
+		end
+	end
+
+	-- Whoever we looked at the longest time ago goes next, so everyone gets a turn
+	local function getNextTarget(now)
+		local best, bestTime
+		for _, plr in playersService:GetPlayers() do
+			if plr ~= lplr and plr ~= spyTarget and (SpyTeam.Enabled or not isTeammate(plr)) and getSpyParts(plr) then
+				local spied = getData(plr).SpiedAt or 1
+				if not best or spied < bestTime then
+					best, bestTime = plr, spied
+				end
+			end
+		end
+		return best or getSpyParts(spyTarget) and spyTarget or nil
+	end
+
+	SpyCam = vape.Categories.Utility:CreateModule({
+		Name = 'SpyCam',
+		Function = function(callback)
+			if callback then
+				spyTarget, spyUntil = nil, 0
+				local goal
+				spyLabel = Instance.new('TextLabel')
+				spyLabel.Size = UDim2.new(1, 0, 0, 30)
+				spyLabel.Position = UDim2.fromScale(0, 0.12)
+				spyLabel.BackgroundTransparency = 1
+				spyLabel.TextColor3 = Color3.new(1, 1, 1)
+				spyLabel.TextStrokeTransparency = 0.4
+				spyLabel.TextSize = 20
+				spyLabel.Font = Enum.Font.GothamBold
+				spyLabel.Text = ''
+				spyLabel.Parent = vape.gui
+				if not CheatDetector.Enabled then
+					notif('SpyCam', 'Turn on CheatDetector too if you want it to record and flag people', 8, 'warning')
+				end
+				SpyCam:Clean(vapeEvents.EntityDamageEvent.Event:Connect(function(event)
+					if SpyStop.Enabled and event.entityInstance == lplr.Character and event.fromEntity and SpyCam.Enabled then
+						notif('SpyCam', 'Someone hit you, so you got your camera back', 5, 'warning')
+						SpyCam:Toggle()
+					end
+				end))
+				-- Runs right after the game moves the camera, so turning it off gives your own view straight back
+				runService:BindToRenderStep('CooSpyCam', Enum.RenderPriority.Camera.Value + 1, function(delta)
+					local now = os.clock()
+					local root, char = getSpyParts(spyTarget)
+					if now >= spyUntil or not root then
+						spyTarget = getNextTarget(now)
+						root, char = getSpyParts(spyTarget)
+						goal = nil
+						if not root then
+							spyUntil = now + 0.5
+							spyLabel.Text = 'SpyCam: nobody to watch'
+							return
+						end
+						local data = getData(spyTarget)
+						data.SpiedAt = now
+						spyUntil = now + SpySeconds.Value * (1 + data.Level)
+						spyRay.FilterDescendantsInstances = {char, gameCamera, lplr.Character}
+						spyLabel.Text = 'Watching '..spyTarget.DisplayName..' (@'..spyTarget.Name..')'..(data.Level == 2 and '  CHEATING?' or data.Level == 1 and '  sus' or '')
+						spyLabel.TextColor3 = data.Level == 2 and Color3.fromRGB(255, 85, 85) or data.Level == 1 and Color3.fromRGB(255, 170, 51) or Color3.new(1, 1, 1)
+					end
+					local head = root.Position + Vector3.new(0, 2, 0)
+					local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+					goal = goal and goal:Lerp(look, math.min(delta * 5, 1)) or look
+					local back = Vector3.new(0, 5, 0) - goal * 13
+					local hit = workspace:Raycast(head, back, spyRay)
+					if hit then
+						back = back.Unit * math.max(hit.Distance - 0.5, 1)
+					end
+					gameCamera.CFrame = CFrame.lookAt(head + back, head + goal * 6)
+				end)
+			else
+				runService:UnbindFromRenderStep('CooSpyCam')
+				spyTarget = nil
+				if spyLabel then
+					spyLabel:Destroy()
+					spyLabel = nil
+				end
+			end
+		end,
+		Tooltip = 'Your camera flies to every player one by one. Sus players get watched longer.\nYou can\'t see your own character while it is on, so stand somewhere safe and set a keybind.'
+	})
+	SpySeconds = SpyCam:CreateSlider({
+		Name = 'Seconds each',
+		Min = 3,
+		Max = 30,
+		Default = 8,
+		Tooltip = 'How long to watch each player. Sus players get 2 to 3 times longer.'
+	})
+	SpyTeam = SpyCam:CreateToggle({
+		Name = 'Watch teammates',
+		Default = true
+	})
+	SpyStop = SpyCam:CreateToggle({
+		Name = 'Stop when hit',
+		Default = true,
+		Tooltip = 'Gives your camera back when someone hits you'
 	})
 end)
