@@ -19640,7 +19640,7 @@ run(function()
 	local Enemy
 	local Player
 	
-	local Request = {Fire = function(self, ...) end}
+	local Request = {SendToServer = function() end}
 	pcall(function()
 		Request = bedwars.Client:Get('PaladinAbilityRequest')
 	end)
@@ -19649,22 +19649,33 @@ run(function()
 		Name = 'AutoLani',
 		Function = function(callback)
 			if callback then
-				local oldstart = 0
+				local fired = false
 	
 				repeat
-					local start = (lplr:GetAttribute('PaladinStartTime') or 0)
-					if oldstart and oldstart ~= start then
+					-- You can only teleport while you're flying, which starts when you use the Scepter of Light.
+					-- The old code watched an attribute the game no longer has, so it never fired
+					local ready = false
+					pcall(function()
+						ready = bedwars.AbilityController:canUseAbility('PALADIN_ABILITY', {disableBlockedAbilityAlert = true})
+					end)
+					if ready and not fired then
 						local player = UseEnemy.Enabled and playersService:FindFirstChild(Enemy.Value) or not UseEnemy.Enabled and playersService:FindFirstChild(Player.Value) or nil
-	
-						if player then
-							task.delay(Delay.Value, function()
-								if AutoLani.Enabled and player.Parent == playersService then
+						if player and player ~= lplr then
+							fired = true
+							-- You only stay in the air about 5 seconds, so never wait longer than that
+							task.delay(math.min(Delay.Value, 4), function()
+								local still = false
+								pcall(function()
+									still = bedwars.AbilityController:canUseAbility('PALADIN_ABILITY', {disableBlockedAbilityAlert = true})
+								end)
+								if AutoLani.Enabled and still and player.Parent == playersService then
 									Request:SendToServer({target = player})
 								end
 							end)
 						end
+					elseif not ready then
+						fired = false
 					end
-					oldstart = start
 					task.wait(0.1)
 				until not AutoLani.Enabled
 			end
@@ -19737,14 +19748,12 @@ run(function()
 	end)
 	Delay = AutoLani:CreateSlider({
 		Name = 'Delay',
-		Min = 1,
-		Max = 20,
-		Default = 5,
-		Suffix = function(val)
-			return val <= 1 and 'sec' or 'secs'
-		end,
-		Decimal = 10,
-		Tooltip = 'Delay between triggers'
+		Min = 0,
+		Max = 4,
+		Default = 1,
+		Decimal = 100,
+		Suffix = 'seconds',
+		Tooltip = 'How long after you fly up before it teleports you to your target. You only stay in the air about 5 seconds'
 	})
 	
 end)
