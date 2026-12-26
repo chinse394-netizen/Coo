@@ -31684,6 +31684,13 @@ run(function()
 	local report = {}
 	local reportPath
 	local banner
+	local RecordVideo
+	local WholeMatch
+	local clips = {}
+	local clipNumber = 0
+	local clipFails = 0
+	local currentClip
+	local stopWanted = false
 	local BedNuke
 	local beds = {}
 	local blockChanges = {}
@@ -31823,6 +31830,7 @@ run(function()
 	end
 
 	local function updateStats()
+		if not statsFrame then return end
 		local list = LiveStats.Enabled and getStats() or {}
 		statsFrame.Visible = #list > 0
 		if #list == 0 then return end
@@ -31898,6 +31906,9 @@ run(function()
 	local function addClue(plr, kind, points, text)
 		local data = getData(plr)
 		local now = os.clock()
+		if currentClip then
+			currentClip.Flagged = true
+		end
 		table.insert(data.Clues, {Time = now, Kind = kind, Points = points})
 		if #report < 3000 then
 			table.insert(report, os.date('%H:%M:%S')..'  '..plr.DisplayName..' (@'..plr.Name..')  '..clues[kind].name..': '..text)
@@ -31935,6 +31946,105 @@ run(function()
 		end
 		save()
 		send(message..'\nLast clue: '..text)
+	end
+
+	-- Roblox asks before it keeps a video, so save them all up and ask one time
+	local function offerClips()
+		if #clips == 0 then return end
+		local list = clips
+		clips = {}
+		local videos = {}
+		for _, clip in list do
+			table.insert(videos, clip.Video)
+		end
+		local ok = pcall(function()
+			captureService:PromptSaveCapturesToGallery(videos, function(results)
+				local saved = 0
+				for _, accepted in results or {} do
+					if accepted then
+						saved += 1
+					end
+				end
+				notif('CheatDetector', saved > 0 and saved..' clips saved. Press Esc and open Captures to see them' or 'No clips were saved', 10, saved > 0 and nil or 'warning')
+			end)
+		end)
+		if not ok then
+			notif('CheatDetector', 'Roblox would not save the clips', 8, 'warning')
+		end
+	end
+
+	local function stopClip()
+		if currentClip and not stopWanted then
+			stopWanted = true
+			pcall(function()
+				captureService:StopVideoCapture()
+			end)
+		elseif not currentClip then
+			offerClips()
+		end
+	end
+
+	-- One Roblox video stops by itself at 30 seconds, so the next one starts right after it
+	local function startClip()
+		clipNumber += 1
+		local clip = {Number = clipNumber, Started = os.clock(), Flagged = false}
+		currentClip = clip
+		stopWanted = false
+		local ok, started = pcall(function()
+			return captureService:StartVideoCaptureAsync(function(_, video)
+				if video and (WholeMatch.Enabled or clip.Flagged) then
+					clip.Video = video
+					table.insert(clips, clip)
+					-- 60 clips is half an hour. Drop the oldest one that has nothing in it
+					if #clips > 60 then
+						local oldest = 1
+						for i, v in clips do
+							if not v.Flagged then
+								oldest = i
+								break
+							end
+						end
+						table.remove(clips, oldest)
+					end
+				end
+				if currentClip == clip then
+					currentClip = nil
+				end
+				if stopWanted then
+					stopWanted = false
+					offerClips()
+				end
+			end, {})
+		end)
+		if ok and started == Enum.VideoCaptureStartedResult.Success then
+			clipFails = 0
+			table.insert(report, os.date('%H:%M:%S')..'  [video '..clip.Number..' started]')
+		else
+			if currentClip == clip then
+				currentClip = nil
+			end
+			clipFails += 1
+			if clipFails == 3 then
+				notif('CheatDetector', 'Roblox would not start recording, so there are no videos this time', 10, 'warning')
+			end
+		end
+	end
+
+	local function updateRecorder(now)
+		local wanted = RecordVideo.Enabled and store.matchState == 1
+		if currentClip then
+			if now - currentClip.Started > 45 then
+				-- Roblox never told us it finished
+				currentClip = nil
+				stopWanted = false
+			elseif not wanted then
+				stopClip()
+			end
+		elseif wanted and clipFails < 3 then
+			task.spawn(startClip)
+		elseif not wanted then
+			offerClips()
+		end
 	end
 
 	local function getRecent(plr, from)
@@ -32405,7 +32515,14 @@ run(function()
 				CheatDetector:Clean(playersService.PlayerRemoving:Connect(function(plr)
 					watched[plr] = nil
 				end))
-				local nextTrail, nextMove, nextStats, nextSave, nextBeds = 0, 0, 0, 0, 0
+				local nextTrail, nextMove, nextStats, nextSave, nextBeds, nextClip = 0, 0, 0, 0, 0, 0
+				clipFails = 0
+				-- Out of the match for good: ask now, since the clips are gone once you leave
+				CheatDetector:Clean(vapeEvents.EntityDeathEvent.Event:Connect(function(deathTable)
+					if deathTable.finalKill and deathTable.entityInstance == lplr.Character then
+						stopClip()
+					end
+				end))
 				makeStats()
 				CheatDetector:Clean(runService.Heartbeat:Connect(function()
 					local now = os.clock()
@@ -32446,6 +32563,10 @@ run(function()
 							end
 						end
 					end
+					if now >= nextClip then
+						nextClip = now + (clipFails > 0 and 5 or 0.25)
+						updateRecorder(now)
+					end
 					if now >= nextBeds then
 						nextBeds = now + 2
 						groundRay.FilterDescendantsInstances = {gameCamera}
@@ -32470,6 +32591,7 @@ run(function()
 				end))
 			else
 				save()
+				stopClip()
 				if statsFrame then
 					statsFrame:Destroy()
 					statsFrame = nil
@@ -32502,6 +32624,16 @@ run(function()
 		Name = 'Live stats',
 		Default = true,
 		Tooltip = 'Shows how fast everyone hits and from how far (average / max).\nRed is more than a normal sword can do. Blue names are your team.'
+	})
+	RecordVideo = CheatDetector:CreateToggle({
+		Name = 'Record video',
+		Default = true,
+		Tooltip = 'Records your screen with the Roblox recorder and asks to save it when the match ends.\nRoblox mutes voice chat while it records.'
+	})
+	WholeMatch = CheatDetector:CreateToggle({
+		Name = 'Keep whole match',
+		Default = true,
+		Tooltip = 'On: keeps every 30 second clip.\nOff: only keeps clips where someone did something sus.'
 	})
 	SaveProof = CheatDetector:CreateToggle({
 		Name = 'Save proof',
