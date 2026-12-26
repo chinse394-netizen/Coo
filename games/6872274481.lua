@@ -31676,6 +31676,8 @@ run(function()
 	local TeamAlert
 	local SaveProof
 	local Webhook
+	local LiveStats
+	local statsLabel
 	local request = request or http_request or (syn and syn.request)
 	local watched = {}
 	local report = {}
@@ -31687,20 +31689,21 @@ run(function()
 	-- max: the most points one kind of clue can give, so weak clues can't call someone a cheater alone
 	local clues = {
 		range = {name = 'Range', max = 7},
+		hitreg = {name = 'Hit reg', max = 8},
 		wall = {name = 'Hits through walls', max = 6},
-		rate = {name = 'Perfect hit speed', max = 6},
+		rate = {name = 'Never misses a swing', max = 2.5},
 		multi = {name = 'Hits many people at once', max = 5},
 		swap = {name = 'Fast hits', max = 5},
 		fly = {name = 'Floating', max = 4},
 		speed = {name = 'Speed', max = 4},
-		behind = {name = 'Hits without looking', max = 2}
+		behind = {name = 'Hits without looking', max = 3}
 	}
 	local moveBoosts = {'InflatedBalloons', 'IsInVehicle', 'FlyingCarpetPilot', 'FlyingCloudPilot', 'ElektraDashing', 'Teleporting', 'SpeedBoost', 'SpeedPieBuff', 'ItemSpeedBoost', 'CloakUpgradeSpeedBoost', 'SpiritSpeedBuffApplied'}
 
 	local function getData(plr)
 		local data = watched[plr]
 		if not data then
-			data = {Trail = {}, Clues = {}, Hits = {}, Victims = {}, Level = 0, LastHit = 0}
+			data = {Trail = {}, Clues = {}, Hits = {}, Victims = {}, Stamps = {}, Run = {}, Gaps = {}, Ranges = {}, Total = 0, Level = 0, LastHit = 0}
 			watched[plr] = data
 		end
 		return data
@@ -31723,6 +31726,40 @@ run(function()
 		return false
 	end
 
+	local function average(list)
+		local total = 0
+		for _, value in list do
+			total += value
+		end
+		return #list > 0 and total / #list or nil
+	end
+
+	-- Everyone's numbers, fastest hits first
+	local function getStats()
+		local list = {}
+		for plr, data in watched do
+			if plr ~= lplr and data.Total >= 3 then
+				local gap = #data.Gaps >= 3 and average(data.Gaps)
+				local far = 0
+				for _, range in data.Ranges do
+					far = math.max(far, range)
+				end
+				table.insert(list, {
+					Pace = gap and 10 / gap or 0,
+					Text = string.format('%s%s: %s, range %.1f (max %.1f), %d hits%s', isTeammate(plr) and '[TEAM] ' or '', plr.DisplayName, gap and string.format('%.1f hits/10s', 10 / gap) or 'hit speed ?', average(data.Ranges) or 0, far, data.Total, data.Level == 2 and '  CHEATING?' or data.Level == 1 and '  sus' or '')
+				})
+			end
+		end
+		table.sort(list, function(a, b)
+			return a.Pace > b.Pace
+		end)
+		local lines = {}
+		for _, v in list do
+			table.insert(lines, v.Text)
+		end
+		return lines
+	end
+
 	local function save()
 		if not SaveProof.Enabled or not writefile then return end
 		pcall(function()
@@ -31730,7 +31767,7 @@ run(function()
 				makefolder('Coo/cheaters')
 			end
 			reportPath = reportPath or 'Coo/cheaters/'..os.date('%Y-%m-%d %H-%M-%S')..'.txt'
-			writefile(reportPath, table.concat(report, '\n'))
+			writefile(reportPath, 'PLAYERS (a normal sword tops out near 33 hits/10s)\n'..table.concat(getStats(), '\n')..'\n\nCLUES\n'..table.concat(report, '\n'))
 		end)
 	end
 
@@ -31855,9 +31892,40 @@ run(function()
 				end
 			end
 		end
+		-- Players show up about 0.1s behind on our screen, so look just after the hit for the real distance
+		local distances = {}
+		for _, a in mine do
+			if a.Time >= hitTime and a.Time <= hitTime + 0.2 then
+				for _, b in theirs do
+					if b.Time == a.Time then
+						table.insert(distances, (b.Position - a.Position).Magnitude)
+					end
+				end
+			end
+		end
+		local data = getData(attacker)
 		local reach = tonumber(weapon.sword.attackRange) or 14.4
-		if gap > reach + 3 then
-			addClue(attacker, 'range', gap > reach + 5 and 3 or 2, string.format('hit %s from %.1f studs, normal is %.1f', victim.Name, gap, reach))
+		local range = average(distances)
+		-- Knockback only pushes people further away, so never trust it past what the closest spot allows
+		range = range and math.min(range, gap + 4)
+		if range then
+			table.insert(data.Ranges, range)
+			if #data.Ranges > 20 then
+				table.remove(data.Ranges, 1)
+			end
+		end
+		if gap > reach + 2.2 then
+			data.FarHits = 0
+			addClue(attacker, 'range', gap > reach + 4 and 3 or 2, string.format('hit %s from %.1f studs or more, normal is %.1f', victim.Name, gap, reach))
+		elseif range and range > reach + 1 and gap > reach - 1.5 then
+			-- Once can be lag. Keeps happening means longer reach
+			data.FarHits = (data.FarHits or 0) + 1
+			if data.FarHits >= 3 then
+				data.FarHits = 0
+				addClue(attacker, 'range', 2, string.format('keeps hitting from about %.1f studs, normal is %.1f', range, reach))
+			end
+		elseif range and range < reach - 3 then
+			data.FarHits = math.max((data.FarHits or 0) - 0.25, 0)
 		end
 		if not looked then
 			addClue(attacker, 'behind', 0.5, 'hit '..victim.Name..' while facing away')
@@ -31876,6 +31944,45 @@ run(function()
 		end
 	end
 
+	-- The game won't let a normal player swing again before the sword is ready (0.3s), and the server
+	-- saves the exact time of every hit, so a row of hits faster than that is not possible by hand
+	local function judgeSpeed(plr, victim, hitTime, weapon)
+		local data = watched[plr]
+		if not CheatDetector.Enabled or not data or not watched[victim] then return end
+		local stamp, best
+		for _, v in watched[victim].Stamps do
+			local off = math.abs(v.Time - hitTime)
+			if off < 0.1 and (not best or off < best) then
+				stamp, best = v.Stamp, off
+			end
+		end
+		if not stamp then return end
+		local gap = stamp - (data.LastStamp or 0)
+		if gap < 0.05 then return end
+		data.LastStamp = stamp
+
+		local speed = tonumber(weapon.sword.attackSpeed) or 0.3
+		local fury = plr.Character and plr.Character:GetAttribute('StatusEffect_fury_potion')
+		if data.Hand == 'frosty_hammer' or (data.SwordName or ''):find('scissor') or fury or gap > speed * 1.4 then
+			table.clear(data.Run)
+			return
+		end
+		table.insert(data.Gaps, gap)
+		if #data.Gaps > 20 then
+			table.remove(data.Gaps, 1)
+		end
+		table.insert(data.Run, gap)
+		if #data.Run >= 5 then
+			local mean = average(data.Run)
+			if mean < speed * 0.972 then
+				addClue(plr, 'hitreg', 2.5, string.format('5 hits in a row every %.3fs, the sword needs %.3fs (%.1f hits per 10s)', mean, speed, 10 / mean))
+				table.clear(data.Run)
+			else
+				table.remove(data.Run, 1)
+			end
+		end
+	end
+
 	local function onDamage(event)
 		-- 0 is a sword hit
 		if event.damageType ~= 0 or not event.fromEntity or not event.entityInstance then return end
@@ -31889,17 +31996,19 @@ run(function()
 		local weapon = data.Sword
 		if not weapon then return end
 		task.delay(0.3, judgeHit, attacker, victim, now, weapon)
+		task.delay(0.12, judgeSpeed, attacker, victim, now, weapon)
 
 		-- One swing can hit a few people, so hits at the same moment count as one
 		local last = data.Hits[#data.Hits]
 		if last and now - last < 0.1 then return end
+		data.Total += 1
 		table.insert(data.Hits, now)
-		while data.Hits[1] and now - data.Hits[1] > 10 do
+		while data.Hits[1] and now - data.Hits[1] > 8 do
 			table.remove(data.Hits, 1)
 		end
-		local most = 10 / math.max((tonumber(weapon.sword.attackSpeed) or 0.3) - 0.017, 0.15)
-		if #data.Hits >= most * 0.93 then
-			addClue(attacker, 'rate', 3, #data.Hits..' hits in 10 seconds, the most possible is about '..math.floor(most))
+		local most = 8 / math.max((tonumber(weapon.sword.attackSpeed) or 0.3) - 0.017, 0.15)
+		if #data.Hits >= most * 0.88 then
+			addClue(attacker, 'rate', 2.5, #data.Hits..' hits in 8 seconds, the most possible is about '..math.floor(most))
 			table.clear(data.Hits)
 		end
 
@@ -31933,6 +32042,7 @@ run(function()
 		local meta = name and bedwars.ItemMeta[name]
 		if meta and meta.sword then
 			data.Sword = meta
+			data.SwordName = name
 			if data.BowAt and now - data.BowAt < 0.25 then
 				data.QuickSwap = now
 			end
@@ -31961,17 +32071,15 @@ run(function()
 			data.AirSince = nil
 		end
 
+		-- Every quarter second has to be fast. A pearl or a respawn is one big jump, so it never counts
 		local old = data.FastSince
-		if not old then
-			data.FastSince = {Time = now, Position = root.Position}
-		elseif now - old.Time >= 2 then
-			local speed = ((root.Position - old.Position) * Vector3.new(1, 0, 1)).Magnitude / (now - old.Time)
-			-- Past 90 is a teleport or a respawn, not running
-			if speed > 42 and speed < 90 then
-				addClue(plr, 'speed', 1.5, string.format('moved at %.0f studs a second for 2 seconds', speed))
-			end
-			data.FastSince = {Time = now, Position = root.Position}
+		local moved = old and ((root.Position - old.Position) * Vector3.new(1, 0, 1)).Magnitude / math.max(now - old.Time, 0.05)
+		local steps = moved and moved > 34 and moved < 90 and old.Steps + 1 or 0
+		if steps >= 10 then
+			steps = 0
+			addClue(plr, 'speed', 1.5, string.format('kept moving at %.0f studs a second for 2.5 seconds', moved))
 		end
+		data.FastSince = {Time = now, Position = root.Position, Steps = steps}
 	end
 
 	CheatDetector = vape.Categories.Utility:CreateModule({
@@ -31982,7 +32090,20 @@ run(function()
 				CheatDetector:Clean(playersService.PlayerRemoving:Connect(function(plr)
 					watched[plr] = nil
 				end))
-				local nextTrail, nextMove = 0, 0
+				local nextTrail, nextMove, nextStats, nextSave = 0, 0, 0, 0
+				statsLabel = Instance.new('TextLabel')
+				statsLabel.Size = UDim2.fromOffset(420, 0)
+				statsLabel.AutomaticSize = Enum.AutomaticSize.Y
+				statsLabel.Position = UDim2.new(0, 10, 0.45, 0)
+				statsLabel.BackgroundColor3 = Color3.new()
+				statsLabel.BackgroundTransparency = 0.5
+				statsLabel.TextColor3 = Color3.new(1, 1, 1)
+				statsLabel.TextXAlignment = Enum.TextXAlignment.Left
+				statsLabel.TextSize = 14
+				statsLabel.Font = Enum.Font.Gotham
+				statsLabel.Text = ''
+				statsLabel.Visible = false
+				statsLabel.Parent = vape.gui
 				CheatDetector:Clean(runService.Heartbeat:Connect(function()
 					local now = os.clock()
 					local doTrail, doMove = now >= nextTrail, now >= nextMove
@@ -31997,6 +32118,14 @@ run(function()
 						local root = char and char.PrimaryPart
 						local humanoid = root and char:FindFirstChildOfClass('Humanoid')
 						local data = getData(plr)
+						local stamp = char and char:GetAttribute('LastDamageTakenTime')
+						if type(stamp) == 'number' and stamp ~= data.Stamp then
+							data.Stamp = stamp
+							table.insert(data.Stamps, {Time = now, Stamp = stamp})
+							if #data.Stamps > 8 then
+								table.remove(data.Stamps, 1)
+							end
+						end
 						if not humanoid or humanoid.Health <= 0 then
 							table.clear(data.Trail)
 							data.AirSince, data.FastSince = nil, nil
@@ -32015,9 +32144,25 @@ run(function()
 							end
 						end
 					end
+					if now >= nextStats then
+						nextStats = now + 0.5
+						local lines = LiveStats.Enabled and getStats() or {}
+						statsLabel.Visible = #lines > 0
+						statsLabel.Text = table.concat(lines, '\n', 1, math.min(#lines, 8))
+					end
+					if now >= nextSave then
+						nextSave = now + 20
+						if #getStats() > 0 then
+							save()
+						end
+					end
 				end))
 			else
 				save()
+				if statsLabel then
+					statsLabel:Destroy()
+					statsLabel = nil
+				end
 				table.clear(watched)
 				table.clear(report)
 				reportPath = nil
@@ -32034,10 +32179,15 @@ run(function()
 		Default = true,
 		Tooltip = 'Big red warning with a sound when it is someone on your team'
 	})
+	LiveStats = CheatDetector:CreateToggle({
+		Name = 'Live stats',
+		Default = true,
+		Tooltip = 'Shows how fast everyone hits and from how far, fastest first.\nA normal sword tops out near 33 hits per 10 seconds.'
+	})
 	SaveProof = CheatDetector:CreateToggle({
 		Name = 'Save proof',
 		Default = true,
-		Tooltip = 'Saves every clue to a text file in Coo/cheaters'
+		Tooltip = 'Saves every clue and everyone\'s stats to a text file in Coo/cheaters'
 	})
 	Webhook = CheatDetector:CreateTextBox({
 		Name = 'Discord webhook',
