@@ -19639,6 +19639,8 @@ run(function()
 	local UseEnemy
 	local Enemy
 	local Player
+	local oldUseAbility
+	local hookedController
 	
 	local Request = {SendToServer = function() end}
 	pcall(function()
@@ -19649,35 +19651,33 @@ run(function()
 		Name = 'AutoLani',
 		Function = function(callback)
 			if callback then
-				local fired = false
-	
-				repeat
-					-- You can only teleport while you're flying, which starts when you use the Scepter of Light.
-					-- The old code watched an attribute the game no longer has, so it never fired
-					local ready = false
-					pcall(function()
-						ready = bedwars.AbilityController:canUseAbility('PALADIN_ABILITY', {disableBlockedAbilityAlert = true})
-					end)
-					if ready and not fired then
-						local player = UseEnemy.Enabled and playersService:FindFirstChild(Enemy.Value) or not UseEnemy.Enabled and playersService:FindFirstChild(Player.Value) or nil
-						if player and player ~= lplr then
-							fired = true
-							-- You only stay in the air about 5 seconds, so never wait longer than that
-							task.delay(math.min(Delay.Value, 4), function()
-								local still = false
-								pcall(function()
-									still = bedwars.AbilityController:canUseAbility('PALADIN_ABILITY', {disableBlockedAbilityAlert = true})
+				-- Hook the game's own scepter ability. The game calls this the instant the Scepter of Light
+				-- is consumed (when you start flying), so this is as early as the teleport can be sent
+				local controller = bedwars.Knit and bedwars.Knit.Controllers and bedwars.Knit.Controllers.ScepterController
+				if controller and not oldUseAbility then
+					hookedController = controller
+					oldUseAbility = controller.useAbility
+					controller.useAbility = function(self, ...)
+						local result = oldUseAbility(self, ...)
+						if AutoLani.Enabled then
+							local player = UseEnemy.Enabled and playersService:FindFirstChild(Enemy.Value) or not UseEnemy.Enabled and playersService:FindFirstChild(Player.Value) or nil
+							if player and player ~= lplr then
+								task.delay(Delay.Value, function()
+									if AutoLani.Enabled and player.Parent == playersService then
+										Request:SendToServer({target = player})
+									end
 								end)
-								if AutoLani.Enabled and still and player.Parent == playersService then
-									Request:SendToServer({target = player})
-								end
-							end)
+							end
 						end
-					elseif not ready then
-						fired = false
+						return result
 					end
-					task.wait(0.1)
-				until not AutoLani.Enabled
+				end
+			else
+				if hookedController and oldUseAbility then
+					hookedController.useAbility = oldUseAbility
+				end
+				oldUseAbility = nil
+				hookedController = nil
 			end
 		end,
 		Tooltip = 'Automatically uses the "scepter of light" ability'
@@ -19750,10 +19750,10 @@ run(function()
 		Name = 'Delay',
 		Min = 0,
 		Max = 4,
-		Default = 1,
+		Default = 0,
 		Decimal = 100,
 		Suffix = 'seconds',
-		Tooltip = 'How long after you fly up before it teleports you to your target. You only stay in the air about 5 seconds'
+		Tooltip = 'Extra wait before the teleport. 0 means the instant you consume the scepter. You only stay in the air about 5 seconds'
 	})
 	
 end)
