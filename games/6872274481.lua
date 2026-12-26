@@ -1197,6 +1197,15 @@ run(function()
 			}
 		elseif remoteName == 'StepOnSnapTrap' and TrapDisabler.Enabled then
 			return {SendToServer = function() end}
+		elseif remoteName == 'PaladinAbilityRequest' and store.getLaniTarget then
+			-- AutoLani: send the player you picked instead of whoever the camera is on
+			return {
+				instance = call.instance,
+				SendToServer = function(_, data, ...)
+					local target = store.getLaniTarget()
+					return call:SendToServer(target and {target = target} or data, ...)
+				end
+			}
 		end
 
 		return call
@@ -19641,46 +19650,70 @@ run(function()
 	local Player
 	local oldUseAbility
 	local hookedController
-	
-	local Request = {SendToServer = function() end}
-	pcall(function()
-		Request = bedwars.Client:Get('PaladinAbilityRequest')
-	end)
-	
+	-- Who you clicked. The list drops people for a moment when teams change, which reset it to None
+	local picked = {}
+
+	local function getTarget()
+		local option = UseEnemy.Enabled and Enemy or Player
+		local name = option.Value ~= 'None' and option.Value or picked[option]
+		local player = name and playersService:FindFirstChild(name)
+		local character = player and player ~= lplr and player.Character
+		local humanoid = character and character:FindFirstChildOfClass('Humanoid')
+		return humanoid and humanoid.Health > 0 and player or nil, name
+	end
+
+	-- Presses the teleport the same way you would. The game then sends who to go to, and we swap in your pick
+	local function teleport(controller)
+		local session = controller.sessionId
+		local pressed
+		local started = os.clock()
+		while AutoLani.Enabled and controller.isAngel and controller.sessionId == session do
+			if not getTarget() then return end
+			if not pressed and bedwars.AbilityController:canUseAbility('PALADIN_ABILITY', {disableBlockedAbilityAlert = true}) then
+				pressed = os.clock()
+				bedwars.AbilityController:useAbility('PALADIN_ABILITY')
+			end
+			if os.clock() - (pressed or started) > 1 then
+				-- The game never answered the press, so finish the flight ourselves. This also sends your pick
+				controller:cleanUp()
+				return
+			end
+			task.wait()
+		end
+	end
+
 	AutoLani = vape.Categories.Minigames:CreateModule({
 		Name = 'AutoLani',
 		Function = function(callback)
 			if callback then
-				-- Hook the game's own scepter ability. The game calls this the instant the Scepter of Light
-				-- is consumed (when you start flying), so this is as early as the teleport can be sent
-				local controller = bedwars.Knit and bedwars.Knit.Controllers and bedwars.Knit.Controllers.ScepterController
-				if controller and not oldUseAbility then
-					hookedController = controller
-					oldUseAbility = controller.useAbility
-					controller.useAbility = function(self, ...)
-						local result = oldUseAbility(self, ...)
-						if AutoLani.Enabled then
-							local player = UseEnemy.Enabled and playersService:FindFirstChild(Enemy.Value) or not UseEnemy.Enabled and playersService:FindFirstChild(Player.Value) or nil
-							if player and player ~= lplr then
-								task.delay(Delay.Value, function()
-									if AutoLani.Enabled and player.Parent == playersService then
-										Request:SendToServer({target = player})
-									end
-								end)
-							end
-						end
-						return result
+				local controller = bedwars.Knit.Controllers.ScepterController
+				if not controller then
+					notif('AutoLani', 'Could not find the scepter in the game', 5, 'alert')
+					return
+				end
+				store.getLaniTarget = getTarget
+				hookedController = controller
+				oldUseAbility = controller.useAbility
+				-- The game calls this when the scepter is used up and you start flying
+				controller.useAbility = function(self, ...)
+					local result = oldUseAbility(self, ...)
+					local target, name = getTarget()
+					if target then
+						task.delay(Delay.Value, teleport, self)
+					else
+						notif('AutoLani', name and name..' is dead or left' or 'Pick a teammate in Selected Player first', 4, 'alert')
 					end
+					return result
 				end
 			else
-				if hookedController and oldUseAbility then
+				store.getLaniTarget = nil
+				if hookedController then
 					hookedController.useAbility = oldUseAbility
+					hookedController, oldUseAbility = nil, nil
 				end
-				oldUseAbility = nil
-				hookedController = nil
 			end
 		end,
-		Tooltip = 'Automatically uses the "scepter of light" ability'
+		Tooltip = 'Flies you to the player you picked as soon as the scepter of light is used'
 	})
 	
 	local friends, enemies = {'None'}, {'None'}
@@ -19700,6 +19733,12 @@ run(function()
 		end
 		Player:Change(friends)
 		Enemy:Change(enemies)
+		-- Put your pick back once they are in the list again
+		for option, name in picked do
+			if option.Value ~= name and table.find(option == Player and friends or enemies, name) then
+				option:SetValue(name)
+			end
+		end
 	end
 	
 	local function addConnection(plr)
@@ -19713,11 +19752,21 @@ run(function()
 	Player = AutoLani:CreateDropdown({
 		Name = 'Selected Player',
 		List = {},
+		Function = function(val, mouse)
+			if mouse or val ~= 'None' then
+				picked[Player] = val ~= 'None' and val or nil
+			end
+		end,
 		Tooltip = 'Player to use the ability on'
 	})
 	Enemy = AutoLani:CreateDropdown({
 		Name = 'Selected Enemy',
 		List = {},
+		Function = function(val, mouse)
+			if mouse or val ~= 'None' then
+				picked[Enemy] = val ~= 'None' and val or nil
+			end
+		end,
 		Tooltip = 'Target to use the ability on',
 		Visible = false
 	})
@@ -19746,14 +19795,15 @@ run(function()
 		end
 		table.clear(teamConnections)
 	end)
+	-- Not called Delay anymore: the old saved 5 seconds kept loading, and the flight ends at 5
 	Delay = AutoLani:CreateSlider({
-		Name = 'Delay',
+		Name = 'Extra wait',
 		Min = 0,
-		Max = 4,
+		Max = 3,
 		Default = 0,
 		Decimal = 100,
 		Suffix = 'seconds',
-		Tooltip = 'Extra wait before the teleport. 0 means the instant you consume the scepter. You only stay in the air about 5 seconds'
+		Tooltip = 'Time to fly around before going to your player. 0 goes right away'
 	})
 	
 end)
