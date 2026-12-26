@@ -12269,7 +12269,9 @@ run(function()
 	end
 	
 	local function handleState()
-		local chest = replicatedStorage.Inventories:FindFirstChild(lplr.Name..'_personal')
+		-- The game moved your personal chest into your PlayerGui
+		local folder = lplr.PlayerGui:FindFirstChild('PrivateInventory')
+		local chest = folder and folder:FindFirstChild(lplr.Name..'_personal')
 		if not chest then return end
 	
 		local mapCF = workspace.MapCFrames:FindFirstChild((lplr:GetAttribute('Team') or 1)..'_spawn')
@@ -20497,6 +20499,8 @@ run(function()
 	local Reserve
 	local Advice
 	local Timers
+	local SellGoal
+	local Scan
 	local label
 
 	local home
@@ -20506,10 +20510,16 @@ run(function()
 	local planted = {}
 	-- Every egg of yours in the world, planted by hand or by us, and when it went down
 	local myEggs = {}
-	-- Real growth time. The server picks 50-60s once per match, so learn it from the first egg
-	local growTime = 60
+	-- The server picks one growth time between 50 and 60s and keeps it all match. Every egg that is
+	-- still growing or just finished narrows it down, and the first finished one makes it exact
+	local growLow, growHigh = 50, 60
+	local growTimes = {}
 	local priceChangedAt
-	local priceGap
+	local priceGaps = {}
+	local scan = {Enemies = {}, Teams = {}, Chest = {}, TeamChest = {}, EnemyChest = {}, Loot = {}}
+	local nextScan, nextLootScan = 0, 0
+	local bedGoneAt
+	local generators
 	local plantFails = 0
 	local stillSince = 0
 	local soldCount = 0
@@ -20577,10 +20587,12 @@ run(function()
 		recording = false
 		local price, currency = getPrice()
 		if priceChangedAt then
-			-- Keep the shortest gap seen: a price that rolls the same number twice looks like a long gap
 			local gap = os.clock() - priceChangedAt
 			if gap > 2 then
-				priceGap = math.min(priceGap or gap, gap)
+				table.insert(priceGaps, gap)
+				if #priceGaps > 20 then
+					table.remove(priceGaps, 1)
+				end
 			end
 		end
 		priceChangedAt = os.clock()
@@ -20603,6 +20615,34 @@ run(function()
 	end
 	vape:Clean(workspace:GetAttributeChangedSignal('ChickenPrice'):Connect(recordPrice))
 	vape:Clean(workspace:GetAttributeChangedSignal('ChickenCurrency'):Connect(recordPrice))
+
+	-- Seconds until the next price, and if that is certain. A price that rolls the same number twice
+	-- looks like one double gap, so those count too. Second result is false when changes are random
+	local function getNextPrice()
+		if #priceGaps == 0 or not priceChangedAt then return end
+		local base = math.huge
+		for _, gap in priceGaps do
+			base = math.min(base, gap)
+		end
+		local total, rounds, fits = 0, 0, 0
+		for _, gap in priceGaps do
+			local times = math.max(math.floor(gap / base + 0.5), 1)
+			if math.abs(gap / times - base) <= math.max(1.2, base * 0.06) then
+				fits += 1
+				total += gap
+				rounds += times
+			end
+		end
+		if fits / #priceGaps < 0.75 then
+			return nil, false
+		end
+		local every = total / rounds
+		local passed = os.clock() - priceChangedAt
+		if passed > every + 1 then
+			passed %= every
+		end
+		return math.max(every - passed, 0), #priceGaps >= 2
+	end
 
 	-- 0 = as cheap as it gets right now, 1 = as high as it gets. The game rolls prices in a range
 	-- that grows as the match goes on, and the highest price seen shows how far it has grown.
@@ -20784,16 +20824,47 @@ run(function()
 
 	local function trackEgg(block)
 		if block.Name ~= 'chicken_egg_block' or myEggs[block] then return end
+		local seen = workspace:GetServerTimeNow()
 		task.defer(function()
 			-- The owner can be set just after the block shows up
 			if block:GetAttribute('PlacedByUserId') == nil then
 				task.wait(0.3)
 			end
 			if AutoTaliyah.Enabled and block.Parent and block:GetAttribute('PlacedByUserId') == lplr.UserId then
-				myEggs[block] = {Placed = os.clock()}
+				-- Every block saves the second it was placed, so an egg we only see later still gets the right timer
+				local placed = block:GetAttribute('PlacedAt')
+				local late = type(placed) == 'number' and seen - placed > 2.5
+				myEggs[block] = {Placed = late and placed + 0.5 or seen, Rough = late}
 				plantFails = 0
 			end
 		end)
+	end
+
+	local function getGrowTime()
+		if #growTimes > 0 then
+			local sorted = table.clone(growTimes)
+			table.sort(sorted)
+			return sorted[math.ceil(#sorted / 2)]
+		end
+		return (growLow + growHigh) / 2
+	end
+
+	local function getEggLeft(egg)
+		return math.max(getGrowTime() - (workspace:GetServerTimeNow() - egg.Placed), 0)
+	end
+
+	local function learnGrowTime(egg)
+		local took = workspace:GetServerTimeNow() - egg.Placed
+		if took < 47 or took > 63 then return end
+		if egg.Rough then
+			growLow = math.max(growLow, math.min(took - 1, 60))
+			growHigh = math.max(math.min(growHigh, took + 1), growLow)
+		else
+			table.insert(growTimes, took)
+			if #growTimes > 9 then
+				table.remove(growTimes, 1)
+			end
+		end
 	end
 
 	local function removeEgg(block)
@@ -20816,10 +20887,14 @@ run(function()
 			end
 			if not table.find(ready, block) then
 				count += 1
-				if not egg.Old then
-					local left = math.max(growTime - (os.clock() - egg.Placed), 0)
-					soonest = math.min(soonest or left, left)
+				local age = workspace:GetServerTimeNow() - egg.Placed
+				if #growTimes == 0 and age > growLow and age < 60 then
+					-- Still growing at this age, so the real time has to be longer
+					growLow = age
+					growHigh = math.max(growHigh, growLow)
 				end
+				local left = getEggLeft(egg)
+				soonest = math.min(soonest or left, left)
 			end
 		end
 		return count, soonest
@@ -20851,7 +20926,7 @@ run(function()
 				egg.Gui.Parent = vape.gui
 			end
 			local done = table.find(ready, block)
-			egg.Gui.Timer.Text = done and 'READY' or egg.Old and '...' or math.ceil(math.max(growTime - (os.clock() - egg.Placed), 0))..'s'
+			egg.Gui.Timer.Text = done and 'READY' or (#growTimes == 0 and '~' or '')..math.ceil(getEggLeft(egg))..'s'
 			egg.Gui.Timer.TextColor3 = done and Color3.fromRGB(90, 255, 120) or Color3.new(1, 1, 1)
 		end
 	end
@@ -20865,6 +20940,294 @@ run(function()
 			end
 		end
 		return false
+	end
+
+	local worthOf = {iron = 1, gold = 5, diamond = 30, emerald = 100, void_crystal = 100}
+
+	local function countFolder(folder, into)
+		for _, item in folder:GetChildren() do
+			if worthOf[item.Name] or item.Name == 'chicken_deploy' or item.Name == 'chicken_egg' then
+				into[item.Name] = (into[item.Name] or 0) + (tonumber(item:GetAttribute('Amount')) or 1)
+			end
+		end
+	end
+
+	-- The game keeps your personal chest in your PlayerGui now, the old spot is empty
+	local function getPersonalChest()
+		local folder = lplr.PlayerGui:FindFirstChild('PrivateInventory')
+		return folder and folder:FindFirstChild(lplr.Name..'_personal')
+	end
+
+	local function getTeamSpawn(team)
+		local frames = workspace:FindFirstChild('MapCFrames')
+		local spawn = frames and frames:FindFirstChild(tostring(team)..'_spawn')
+		return spawn and spawn.Value.Position
+	end
+
+	local function getTeamName(player)
+		return player.Team and player.Team.Name or 'Team '..tostring(player:GetAttribute('Team'))
+	end
+
+	-- What the scoreboard says about a team's bed. nil when it has not told us yet
+	local function isBedGone(team)
+		local ok, status = pcall(function()
+			local list = bedwars.Store:getState().Bedwars.teamBedStatus
+			return list[tostring(team)] or list[team]
+		end)
+		if ok and status then
+			return status == 'bed_broken'
+		end
+	end
+
+	-- Diamond and emerald generators never move, so this only looks once
+	local function findGenerators()
+		generators = {}
+		for index, object in workspace:GetDescendants() do
+			if index % 3000 == 0 then
+				task.wait()
+			end
+			if object.Name == 'GeneratorAdornee' and object:IsA('BasePart') then
+				local id = tostring(object:GetAttribute('Id')):lower()
+				local kind = id:find('emerald') and 'emerald' or id:find('diamond') and 'diamond'
+				if kind then
+					table.insert(generators, {Position = object.Position, Kind = kind})
+				end
+			end
+		end
+	end
+
+	local function getArmor(inventory)
+		for _, item in inventory and inventory.armor or {} do
+			local itemType = type(item) == 'table' and item.itemType
+			if itemType and itemType:find('chestplate') then
+				return itemType:gsub('_chestplate', '')
+			end
+		end
+	end
+
+	-- What one enemy is up to, and how worried to be (higher is worse)
+	local function getActivity(ent, position)
+		local spot = ent.RootPart.Position
+		local fromHome = home and (spot - home).Magnitude or math.huge
+		if fromHome < 40 then
+			return 'AT YOUR BASE', 100
+		end
+		if home and fromHome < 220 then
+			local toHome = (home - spot) * Vector3.new(1, 0, 1)
+			local closing = toHome.Magnitude > 0.1 and getMeasuredVelocity(ent):Dot(toHome.Unit) or 0
+			if closing > 9 then
+				local time = fromHome / closing
+				-- Has to keep it up for a moment, or everyone strafing in the middle looks like a rush
+				ent.TaliyahRush = ent.TaliyahRush or os.clock()
+				if os.clock() - ent.TaliyahRush > 1 and time < 20 then
+					return 'RUSHING YOUR BASE ('..math.ceil(time)..'s)', 90 - time, time
+				end
+			else
+				ent.TaliyahRush = nil
+			end
+		end
+		if (spot - position).Magnitude < 45 then
+			return 'near you', 60
+		end
+		for _, generator in generators or {} do
+			if (generator.Position - spot).Magnitude < 22 then
+				return 'getting '..generator.Kind..'s', generator.Kind == 'emerald' and 40 or 30
+			end
+		end
+		local base = getTeamSpawn(ent.Player:GetAttribute('Team'))
+		if base and (base - spot).Magnitude < 65 then
+			return 'at their base', 10
+		end
+		return 'moving around', 20
+	end
+
+	local function scanEnemies(position)
+		local list, teams = {}, {}
+		local mine = tostring(lplr:GetAttribute('Team'))
+		for _, player in playersService:GetPlayers() do
+			local team = player:GetAttribute('Team')
+			if team and tostring(team) ~= mine then
+				local key = tostring(team)
+				teams[key] = teams[key] or {Name = getTeamName(player), Id = team, Players = 0, Seen = 0, Home = 0}
+				teams[key].Players += 1
+			end
+		end
+		for _, ent in entitylib.List do
+			if not ent.Player or not ent.Targetable or not ent.RootPart or ent.Health <= 0 then continue end
+			local text, danger, time = getActivity(ent, position)
+			local inventory = store.inventories[ent.Player]
+			local hand = inventory and inventory.hand
+			local armor = getArmor(inventory)
+			if armor == 'diamond' or armor == 'emerald' then
+				danger += 5
+			end
+			table.insert(list, {
+				Name = ent.Player.DisplayName,
+				Team = getTeamName(ent.Player),
+				Text = text,
+				Danger = danger,
+				Time = time,
+				Armor = armor,
+				Hand = hand and type(hand) == 'table' and hand.itemType,
+				Health = math.floor(ent.Health),
+				Position = ent.RootPart.Position
+			})
+			local team = teams[tostring(ent.Player:GetAttribute('Team'))]
+			if team then
+				team.Seen += 1
+				if text == 'at their base' then
+					team.Home += 1
+				end
+			end
+		end
+		for key, team in teams do
+			team.BedGone = isBedGone(key)
+			team.Base = getTeamSpawn(team.Id)
+		end
+		table.sort(list, function(a, b)
+			return a.Danger > b.Danger
+		end)
+		scan.Enemies, scan.Teams = list, teams
+	end
+
+	-- Everything in chests we can see, plus piles of drops lying around
+	local function scanLoot(position)
+		local own, team, enemy, seen = {}, {}, {}, {}
+		local personal = getPersonalChest()
+		if personal then
+			countFolder(personal, own)
+		end
+		for _, chest in collectionService:GetTagged('chest') do
+			local value = chest:IsA('BasePart') and chest:FindFirstChild('ChestFolderValue')
+			local folder = value and value.Value
+			if folder and folder ~= personal and not seen[folder] then
+				seen[folder] = true
+				countFolder(folder, isHome(chest.Position) and team or enemy)
+			end
+		end
+		scan.Chest, scan.TeamChest, scan.EnemyChest = own, team, enemy
+
+		local piles = {}
+		for _, drop in collectionService:GetTagged('ItemDrop') do
+			local worth = worthOf[drop.Name]
+			local part = worth and (drop:IsA('BasePart') and drop or drop:FindFirstChild('Handle'))
+			if part then
+				local amount = tonumber(drop:GetAttribute('Amount')) or 1
+				local pile
+				for _, other in piles do
+					if (other.Position - part.Position).Magnitude < 14 then
+						pile = other
+						break
+					end
+				end
+				if not pile then
+					pile = {Position = part.Position, Worth = 0, Items = {}}
+					table.insert(piles, pile)
+				end
+				pile.Worth += amount * worth
+				pile.Items[drop.Name] = (pile.Items[drop.Name] or 0) + amount
+			end
+		end
+		-- Best one for the time it takes, skipping any an enemy gets to first
+		local best, bestScore
+		for _, pile in piles do
+			pile.Walk = getWalkTime(position, pile.Position)
+			local taken = math.abs(pile.Position.Y - position.Y) > 60
+			for _, enemyInfo in scan.Enemies do
+				if (enemyInfo.Position - pile.Position).Magnitude < (position - pile.Position).Magnitude and (enemyInfo.Position - pile.Position).Magnitude < 60 then
+					taken = true
+				end
+			end
+			local score = pile.Worth / (pile.Walk + 4)
+			if not taken and pile.Worth >= 40 and (not bestScore or score > bestScore) then
+				best, bestScore = pile, score
+			end
+		end
+		scan.Loot = best or {}
+	end
+
+	-- ahead, left, right or behind, from where your camera looks
+	local function getDirection(from, to)
+		local look = gameCamera.CFrame:VectorToObjectSpace(to - from)
+		if math.abs(look.X) > math.abs(look.Z) then
+			return look.X > 0 and 'right' or 'left'
+		end
+		return look.Z < 0 and 'ahead' or 'behind'
+	end
+
+	local function describe(items)
+		local parts = {}
+		for _, name in {'emerald', 'diamond', 'void_crystal', 'gold', 'iron'} do
+			if (items[name] or 0) > 0 then
+				table.insert(parts, items[name]..' '..name:gsub('_', ' '))
+			end
+		end
+		return #parts > 0 and table.concat(parts, ', ') or 'nothing'
+	end
+
+	local armorTiers = {leather = 1, iron = 2, diamond = 3, emerald = 4}
+	local swordTiers = {wood_sword = 1, stone_sword = 2, iron_sword = 3, diamond_sword = 4, emerald_sword = 5}
+	local goals = {
+		{item = 'iron_chestplate', name = 'Iron Armor', armor = 2},
+		{item = 'iron_sword', name = 'Iron Sword', sword = 3},
+		{item = 'diamond_chestplate', name = 'Diamond Armor', armor = 3},
+		{item = 'diamond_sword', name = 'Diamond Sword', sword = 4},
+		{item = 'emerald_chestplate', name = 'Emerald Armor', armor = 4},
+		{item = 'emerald_sword', name = 'Emerald Sword', sword = 5}
+	}
+
+	-- The next gear you are missing, its real shop price, and how much of it you already own
+	local function getGoal()
+		local armor = armorTiers[getArmor(store.inventory.inventory) or ''] or 0
+		local sword = 0
+		for _, item in store.inventory.inventory.items do
+			sword = math.max(sword, swordTiers[item.itemType] or 0)
+		end
+		for _, goal in goals do
+			if (goal.armor or 0) <= armor and goal.armor or (goal.sword or 0) <= sword and goal.sword then continue end
+			local ok, item = pcall(function()
+				return bedwars.Shop.getShopItem(goal.item, lplr)
+			end)
+			if not ok or not item or item.disabled or item.lockedByForge or type(item.price) ~= 'number' then continue end
+			if item.ignoredByKit and table.find(item.ignoredByKit, 'taliyah') then continue end
+			local pocket, chest = getAmount(item.currency), scan.Chest[item.currency] or 0
+			return {Name = goal.name, Price = item.price, Currency = item.currency, Pocket = pocket, Chest = chest, Short = math.max(item.price - pocket - chest, 0)}
+		end
+	end
+
+	-- Diamonds are only good for team upgrades
+	local function getUpgradeAdvice()
+		local diamonds = getAmount('diamond') + (scan.Chest.diamond or 0) + (scan.TeamChest.diamond or 0)
+		if diamonds < 4 then return end
+		local best
+		pcall(function()
+			local list = bedwars.Store:getState().Bedwars.teamUpgrades
+			local team = lplr:GetAttribute('Team')
+			local bought = list[tostring(team)] or list[team] or {}
+			for key, upgrade in bedwars.TeamUpgradeMeta do
+				local tier = upgrade.tiers and upgrade.tiers[(bought[key] or 0) + 1]
+				if tier and tier.cost <= diamonds and (not best or (upgrade.order or 9) < best.Order) then
+					best = {Name = upgrade.name, Cost = tier.cost, Order = upgrade.order or 9}
+				end
+			end
+		end)
+		return best and 'Team has '..diamonds..' diamonds: buy '..best.Name..' ('..best.Cost..')'
+	end
+
+	-- Seconds until the game breaks every bed by itself, if that is on the event list
+	local function getBedDeadline()
+		local soonest
+		pcall(function()
+			local now = workspace:GetServerTimeNow()
+			for _, event in bedwars.Store:getState().Game.matchEvents do
+				local name = tostring(event.name):lower()
+				local left = event.time - now
+				if left > 0 and (name:find('bed') or name:find('sudden')) and (not soonest or left < soonest) then
+					soonest = left
+				end
+			end
+		end)
+		return soonest
 	end
 
 	-- Flat spot in reach, closest to your bed so eggs stay behind the defense. Never your own spot,
@@ -20946,18 +21309,40 @@ run(function()
 
 	-- What to do right now, most important first (written for ranked squads)
 	local function getAdvice(state)
+		local rush = state.rush
 		if state.enemy then
 			if state.health < 0.4 then
-				return 'LOW HP: back off to your team'
+				return bedBroken and 'LOW HP, NO BED: run, you do not come back' or 'LOW HP: back off to your team'
+			end
+			if bedBroken and state.nearby >= 2 then
+				return 'NO BED and '..state.nearby..' enemies close: get out, do not take this fight'
 			end
 			return state.fighting < 4 and state.chickens > 0 and 'ENEMY CLOSE: fight next to your chickens' or 'ENEMY CLOSE: fight with your team'
 		end
 		if state.raided and not bedBroken then
 			return 'ENEMY AT YOUR BASE: go back, save the bed and eggs'
 		end
+		if rush and not bedBroken then
+			if state.home then
+				return 'RUSH COMING: '..rush.Name..' is here in '..math.ceil(rush.Time)..'s, stand by the bed'
+			end
+			return 'RUSH COMING: '..rush.Name..' hits base in '..math.ceil(rush.Time)..'s, you are '..math.ceil(state.homeWalk or 0)..'s away'
+		end
 		if bedBroken then
 			if state.chickens > 0 then
-				return 'BED GONE: go sell all '..state.chickens..' chickens, buy armor'
+				if state.holdPrice then
+					return 'BED GONE: price is bad, new one in '..math.ceil(state.nextPrice)..'s. Wait by the shop, then sell '..state.chickens
+				end
+				return 'BED GONE: '..(state.shop and 'stay here, selling ' or 'go sell ')..state.chickens..' chickens now, buy armor'
+			end
+			if state.ready > 0 and state.homeWalk and state.homeWalk < 15 then
+				return 'BED GONE: grab your '..state.ready..' ready eggs, then sell them'
+			end
+			if state.goal and state.goal.Short == 0 then
+				return 'BED GONE: buy '..state.goal.Name..', you have enough'..(state.goal.Pocket < state.goal.Price and ' (take it out of your chest)' or '')
+			end
+			if state.soonest and state.homeWalk and state.soonest < 20 and state.homeWalk < 15 then
+				return 'BED GONE: last eggs in '..math.ceil(state.soonest)..'s, wait there if it is quiet'
 			end
 			return 'BED GONE: stay with your team, do not fight alone'
 		end
@@ -20965,36 +21350,48 @@ run(function()
 			return state.ready..' EGGS READY: walk next to them at base'
 		end
 		local high = state.rating and state.rating >= sellAt()
-		if state.chickens > 0 and (high or state.sellIron) then
-			local reason = high and 'PRICE HIGH' or 'GOOD IRON PRICE'
+		if state.chickens > 0 and (high or state.sellIron or state.sellGoal or state.lastSell) then
+			local reason = high and 'PRICE HIGH' or state.lastSell and 'BEDS BREAK SOON' or state.sellGoal and 'SELL FOR '..state.goal.Name:upper() or 'GOOD IRON PRICE'
 			if state.shop then
-				return reason..': stay here, sell '..state.chickens
+				return reason..': stay here, selling'
 			end
-			if state.nextPrice and state.shopWalk and state.shopWalk > state.nextPrice then
-				return reason..' but it changes in '..state.nextPrice..'s, too far to make it'
+			if state.nextPrice and state.nextSure and state.shopWalk and state.shopWalk > state.nextPrice and not state.lastSell then
+				return reason..' but it changes in '..math.ceil(state.nextPrice)..'s, too far to make it'
 			end
 			return reason..': run to the shop, sell '..state.chickens..(state.shopWalk and ' ('..math.ceil(state.shopWalk)..'s run)' or '')
 		end
-		if state.eggs > 0 then
+		if state.goal and state.goal.Short == 0 then
+			return 'BUY '..state.goal.Name:upper()..' now, you have enough'..(state.goal.Pocket < state.goal.Price and ' (some is in your chest)' or '')
+		end
+		if state.eggs > 0 and not state.lastSell then
 			return state.home and 'Stand on open ground here, planting eggs' or 'Go back to base to plant '..state.eggs..' eggs'
 		end
 		if state.elapsed < 60 then
 			return 'START: get iron, help cover the bed with wool'
 		end
-		if state.rating and state.rating <= buyAt() and state.growing < maxEggs() then
+		if state.loot and state.loot.Worth and state.loot.Walk < 9 then
+			return 'LOOT: '..describe(state.loot.Items)..' '..state.lootSide..', '..math.ceil(state.loot.Walk)..'s run'
+		end
+		if state.canGrow and state.rating and state.rating <= buyAt() and state.growing < maxEggs() then
 			return state.shop and 'EGGS CHEAP: stay here, buying' or 'EGGS CHEAP: go to the shop and buy'
 		end
-		if state.nest and getAmount(state.nest.currency) >= state.nest.price then
+		if state.canGrow and state.nest and getAmount(state.nest.currency) >= state.nest.price then
 			return 'Buy the '..state.nest.name..' ('..state.nest.price..' '..state.nest.currency..') at the shop'
-		end
-		if state.chickens >= 6 then
-			return 'HOLD: put chickens in your personal chest so you do not lose them'
 		end
 		if state.soonest and not state.home and state.homeWalk and state.soonest <= state.homeWalk + 3 then
 			return 'LEAVE NOW: egg ready in '..math.ceil(state.soonest)..'s, base is a '..math.ceil(state.homeWalk)..'s run'
 		end
 		if state.soonest and state.home and state.soonest < 10 then
 			return 'Stay at base, egg ready in '..math.ceil(state.soonest)..'s'
+		end
+		if state.upgrade then
+			return state.upgrade
+		end
+		if state.chickens >= 6 then
+			return 'HOLD: put chickens in your personal chest so you do not lose them'
+		end
+		if state.empty and state.elapsed > 120 then
+			return state.empty.Name:upper()..' BED IS UP and nobody is home: tell your team to rush it'
 		end
 		if state.elapsed < 300 then
 			return 'Guard base while eggs grow, teammates get diamonds and emeralds'
@@ -21018,24 +21415,20 @@ run(function()
 						trackEgg(block)
 						-- Turned ready: remember how long it really took
 						local egg = tag == 'HarvestableCrop' and myEggs[block]
-						if egg and not egg.Old then
-							local took = os.clock() - egg.Placed
-							if took > 45 and took < 65 then
-								growTime = took
-							end
+						if egg and not egg.Done then
+							egg.Done = true
+							learnGrowTime(egg)
 						end
 					end))
 				end
 				for _, block in store.blocks do
-					if block.Name == 'chicken_egg_block' and block:GetAttribute('PlacedByUserId') == lplr.UserId then
-						-- Planted before we turned on, so its timer is unknown
-						myEggs[block] = {Placed = os.clock(), Old = true}
-					end
+					trackEgg(block)
 				end
 
 				label = Instance.new('TextLabel')
-				label.Size = UDim2.fromOffset(390, 128)
-				label.Position = UDim2.new(0.5, -195, 0, 90)
+				label.Size = UDim2.fromOffset(440, 0)
+				label.AutomaticSize = Enum.AutomaticSize.Y
+				label.Position = UDim2.new(0.5, -220, 0, 90)
 				label.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
 				label.BackgroundTransparency = 0.25
 				label.TextColor3 = Color3.new(1, 1, 1)
@@ -21062,6 +21455,16 @@ run(function()
 							if not home then
 								findHome()
 							end
+							-- The scoreboard knows even if the bed broke before this was on
+							local gone = isBedGone(lplr:GetAttribute('Team'))
+							if gone ~= nil then
+								bedBroken = gone
+							end
+							bedGoneAt = bedBroken and (bedGoneAt or os.clock()) or nil
+							if not generators then
+								generators = {}
+								task.spawn(findGenerators)
+							end
 							local position = entitylib.character.RootPart.Position
 							local humanoid = entitylib.character.Humanoid
 							local price, currency = getPrice()
@@ -21079,7 +21482,42 @@ run(function()
 							local sellIron, ironText = getIronAdvice(price, currency, getAmount('iron'), rating)
 							sellIron = sellIron and SellIron.Enabled
 							-- A new price can't be timed until a full one has gone by
-							local nextPrice = priceGap and priceChangedAt and math.ceil(math.max(priceGap - (os.clock() - priceChangedAt), 0))
+							local nextPrice, nextSure = getNextPrice()
+
+							if os.clock() > nextScan then
+								nextScan = os.clock() + 0.4
+								scanEnemies(position)
+							end
+							if os.clock() > nextLootScan then
+								nextLootScan = os.clock() + 1
+								scanLoot(position)
+							end
+							local rush, nearby = nil, 0
+							for _, v in scan.Enemies do
+								if v.Time and (not rush or v.Time < rush.Time) then
+									rush = v
+								end
+								if (v.Position - position).Magnitude < 50 then
+									nearby += 1
+								end
+							end
+							local goal = getGoal()
+							local shopWalk = getShopWalk(position)
+							local homeWalk = home and getWalkTime(position, home)
+							-- Eggs only pay off if they can grow and get sold before the beds break
+							local deadline = getBedDeadline()
+							local canGrow = not bedBroken and (not deadline or deadline > getGrowTime() + 25)
+							local lastSell = not bedBroken and deadline ~= nil and deadline < 40
+							-- Take an okay price when these chickens finish your next armor or sword
+							local sellGoal = SellGoal.Enabled and goal and goal.Short > 0 and currency == goal.Currency and chickens * price >= goal.Short and rating and rating >= 0.35 or false
+							-- No bed: sell right away, unless it's quiet and a bad price is about to change
+							local holdPrice = bedBroken and os.clock() - bedGoneAt < 15 and rating and rating < 0.3 and nextPrice and nextSure and nextPrice <= 12 and nearby == 0 and health > 0.6 or false
+							local empty
+							for _, team in scan.Teams do
+								if team.BedGone == false and team.Seen > 0 and team.Home == 0 and team.Seen >= team.Players then
+									empty = team
+								end
+							end
 
 							-- KillauraV2's Fast hits throws chickens too; only let it when it's worth it
 							store.keepChickens = not (Fight.Enabled and enemy and fighting < 4 and (chickens > Reserve.Value or health < 0.4))
@@ -21090,6 +21528,8 @@ run(function()
 							end
 							if raided and growing + #ready > 0 then
 								tell('raid', 'Enemy at your base! Your eggs and bed are in danger')
+							elseif rush and Scan.Enabled and not bedBroken then
+								tell('rush', rush.Name..' is rushing your base, '..math.ceil(rush.Time)..'s away')
 							end
 							if chickens > 0 and rating and rating >= sellAt() and not shopId then
 								tell('sell', 'Price is HIGH ('..price..' '..currency..'). Go sell '..chickens..' chickens')
@@ -21117,19 +21557,21 @@ run(function()
 							end
 
 							-- Waits until you stand still, so it doesn't drop eggs while you run around
-							if Plant.Enabled and eggs > 0 and not enemy and not bedBroken and isHome(position) and os.clock() - stillSince > 0.5 then
+							if Plant.Enabled and eggs > 0 and not enemy and canGrow and isHome(position) and os.clock() - stillSince > 0.5 then
 								plantEgg()
 							end
 
 							if shopId then
-								local canSell = chickens > 0 and (bedBroken or sellIron or rating and rating >= sellAt())
+								local canSell = chickens > 0 and (bedBroken and not holdPrice or lastSell or sellIron or sellGoal or rating and rating >= sellAt()) or false
 								-- The Iron Nest barely helps by itself, so wait until the Diamond one is in reach
 								local nestReady = nest and (nest.item ~= 'iron_chicken_nest' or getAmount('emerald') >= 2 or matchTime > 240)
 								-- The last two cost a lot; keep the same again for eggs or they leave you broke
 								if nest and nest.price >= 4 and nest.currency == 'emerald' and getAmount('emerald') < nest.price * 2 then
 									nestReady = false
 								end
-								local wantEggs = not bedBroken and rating and rating <= buyAt() and eggs + growing < maxEggs()
+								-- Don't spend what you just saved up for armor or a sword on eggs
+								local saved = goal and goal.Short == 0 and goal.Currency == currency and goal.Price - goal.Chest or 0
+								local wantEggs = canGrow and getAmount(currency) - price >= saved and rating and rating <= buyAt() and eggs + growing < maxEggs()
 								if Sell.Enabled and canSell then
 									purchase('chicken_shop_item', shopId, function(success)
 										if success then
@@ -21137,7 +21579,7 @@ run(function()
 											earned[currency] = (earned[currency] or 0) + price
 										end
 									end)
-								elseif Nests.Enabled and nestReady and not bedBroken and os.clock() > retryNest and getAmount(nest.currency) - keepFor(nest.currency) >= nest.price then
+								elseif Nests.Enabled and nestReady and canGrow and os.clock() > retryNest and getAmount(nest.currency) - keepFor(nest.currency) >= nest.price then
 									purchase(nest.item, shopId, function(success)
 										if success then
 											ownedNests[nest.item] = true
@@ -21159,10 +21601,11 @@ run(function()
 
 							label.Visible = Advice.Enabled
 							if Advice.Enabled then
-								local verdict = not rating and 'learning prices' or rating >= sellAt() and 'SELL' or sellIron and 'SELL FOR IRON' or rating <= buyAt() and 'BUY' or 'WAIT'
+								local verdict = not rating and 'learning prices' or rating >= sellAt() and 'SELL' or sellGoal and 'SELL FOR '..goal.Name:upper() or sellIron and 'SELL FOR IRON' or rating <= buyAt() and 'BUY' or 'WAIT'
 								local eventName, eventLeft = getNextEvent()
-								label.Text = getAdvice({
+								local lines = {getAdvice({
 									enemy = enemy,
+									nearby = nearby,
 									health = health,
 									fighting = fighting,
 									chickens = chickens,
@@ -21170,17 +21613,61 @@ run(function()
 									growing = growing,
 									soonest = soonest,
 									raided = raided,
+									rush = Scan.Enabled and rush or nil,
 									ready = #ready,
 									rating = rating,
 									shop = shopId,
 									home = isHome(position),
 									nest = nest,
+									goal = goal,
+									upgrade = getUpgradeAdvice(),
+									loot = scan.Loot,
+									lootSide = scan.Loot.Position and getDirection(position, scan.Loot.Position) or '',
+									empty = Scan.Enabled and empty or nil,
+									canGrow = canGrow,
+									lastSell = lastSell,
+									holdPrice = holdPrice,
 									sellIron = sellIron,
+									sellGoal = sellGoal,
 									nextPrice = nextPrice,
-									shopWalk = getShopWalk(position),
-									homeWalk = home and getWalkTime(position, home),
+									nextSure = nextSure,
+									shopWalk = shopWalk,
+									homeWalk = homeWalk,
 									elapsed = matchTime
-								})..'\nMatch '..string.format('%d:%02d', matchTime // 60, matchTime % 60)..(eventName and '  '..eventName..' in '..string.format('%d:%02d', eventLeft // 60, eventLeft % 60) or '')..'\n1 chicken = '..price..' '..currency..' ('..verdict..')'..(nextPrice and '  new price in ~'..nextPrice..'s' or '')..'\nSell for iron? '..ironText..'\nEggs '..eggs..'  Growing '..growing..'  Ready '..#ready..'  Chickens '..chickens..'\nSold '..soldCount..' for '..earned.emerald..' emerald, '..earned.iron..' iron'
+								})}
+								table.insert(lines, 'Match '..string.format('%d:%02d', matchTime // 60, matchTime % 60)..(eventName and '  '..eventName..' in '..string.format('%d:%02d', eventLeft // 60, eventLeft % 60) or '')..'  Your bed: '..(bedBroken and 'GONE' or 'up'))
+								local priceTime = nextPrice and '  new price in '..(nextSure and '' or '~')..math.ceil(nextPrice)..'s' or nextSure == false and '  price changes at random times' or ''
+								table.insert(lines, '1 chicken = '..price..' '..currency..' ('..verdict..')'..priceTime)
+								if SellIron.Enabled then
+									table.insert(lines, 'Sell for iron? '..ironText)
+								end
+								table.insert(lines, 'Eggs '..eggs..'  Growing '..growing..(soonest and ' (next '..(#growTimes == 0 and '~' or '')..math.ceil(soonest)..'s)' or '')..'  Ready '..#ready..'  Chickens '..chickens..((scan.Chest.chicken_deploy or 0) > 0 and ' +'..scan.Chest.chicken_deploy..' in chest' or ''))
+								table.insert(lines, 'You: '..describe({iron = getAmount('iron'), gold = getAmount('gold'), diamond = getAmount('diamond'), emerald = getAmount('emerald'), void_crystal = getAmount('void_crystal')}))
+								table.insert(lines, 'Your chest: '..describe(scan.Chest)..'  Team chest: '..describe(scan.TeamChest))
+								if goal then
+									local need = goal.Short > 0 and 'need '..goal.Short..' more' or 'you have enough'
+									if goal.Short > 0 and currency == goal.Currency and price > 0 then
+										need ..= ' (sell '..math.ceil(goal.Short / price)..')'
+									end
+									table.insert(lines, 'Next: '..goal.Name..' '..goal.Price..' '..goal.Currency..', '..need)
+								end
+								if Scan.Enabled then
+									local beds, dead = 0, 0
+									for _, team in scan.Teams do
+										if team.BedGone then
+											dead += 1
+										else
+											beds += 1
+										end
+									end
+									table.insert(lines, 'Enemy beds: '..beds..' up, '..dead..' gone'..(next(scan.EnemyChest) and '  Enemy chests: '..describe(scan.EnemyChest) or ''))
+									for index = 1, math.min(#scan.Enemies, 4) do
+										local v = scan.Enemies[index]
+										table.insert(lines, v.Team..' '..v.Name..': '..v.Text..', '..v.Health..' hp'..(v.Armor and ', '..v.Armor..' armor' or '')..(v.Hand and ', holding '..v.Hand:gsub('_', ' ') or ''))
+									end
+								end
+								table.insert(lines, 'Sold '..soldCount..' for '..earned.emerald..' emerald, '..earned.iron..' iron')
+								label.Text = table.concat(lines, '\n')
 							end
 						end)
 						if not ok and shared.VapeDeveloper then
@@ -21286,9 +21773,19 @@ run(function()
 		Default = true,
 		Tooltip = 'Shows how long each egg has left, through walls'
 	})
+	SellGoal = AutoTaliyah:CreateToggle({
+		Name = 'Sell for gear',
+		Default = true,
+		Tooltip = 'Also sells at an okay price when it gets you your next armor or sword right now'
+	})
 	Advice = AutoTaliyah:CreateToggle({
 		Name = 'Tell me what to do',
 		Default = true
+	})
+	Scan = AutoTaliyah:CreateToggle({
+		Name = 'Show enemies',
+		Default = true,
+		Tooltip = 'Shows what the 4 most dangerous enemies are doing, warns about rushes and tells you when a base is empty'
 	})
 end)
 
@@ -21866,7 +22363,7 @@ run(function()
 						if y < 0 and (x ~= 0 or z ~= 0) then continue end
 						local cell = base + Vector3.new(x, y, z)
 						if holes[cell] or os.clock() - (opened[cell] or -100) < 15 or os.clock() < (refused[cell] or 0) or getPlacedBlock(cell * 3) then continue end
-						holes[cell] = {Broken = os.clock(), Tried = 0, Fails = 0, Cover = true}
+						holes[cell] = {Broken = os.clock(), Tried = 0, Cover = true}
 					end
 				end
 			end
@@ -21887,6 +22384,17 @@ run(function()
 			end
 		end
 		return best
+	end
+
+	-- The block in your hand right now, or nil if it's a sword, a bow or anything else
+	local function getHeldBlock()
+		local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+		local tool = hand and hand.Value
+		local meta = tool and bedwars.ItemMeta[tool.Name]
+		local block = meta and meta.block
+		if block and block.health and block.greedyMesh and not block.collectionServiceTags and not block.maxPlaced and not table.find(Blacklist.ListEnabled, tool.Name) then
+			return tool.Name
+		end
 	end
 
 	-- The server takes 300 item swaps a minute in total, so leave plenty for Killaura
@@ -21987,7 +22495,7 @@ run(function()
 					end
 					if isNearTeamCoil(cell) then
 						refused[cell] = nil
-						holes[cell] = {Broken = os.clock(), Tried = 0, Fails = 0}
+						holes[cell] = {Broken = os.clock(), Tried = 0}
 					end
 				end))
 
@@ -22033,17 +22541,15 @@ run(function()
 								startBurst(item)
 							end
 							local hole = holes[closest]
-							local held = burst ~= nil
-							-- Without the block in hand, only try a few times per hole
-							if hole and (held or hole.Fails < 3) then
+							-- Only ever place the block that is really in your hand. It used to try without
+							-- holding it, so you built with your sword out and the server said no
+							local block = getHeldBlock()
+							if hole and block and not (burst and isBusy()) then
 								hole.Tried = os.clock()
-								hole.Fails += 1
-								if held then
-									hole.Held = (hole.Held or 0) + 1
-								end
+								hole.Held = (hole.Held or 0) + 1
 								lastPlace = os.clock()
 								task.spawn(function()
-									pcall(bedwars.placeBlock, closest * 3, held and burst.Item or item.itemType)
+									pcall(bedwars.placeBlock, closest * 3, block)
 								end)
 							end
 						end
@@ -22335,8 +22841,7 @@ run(function()
         if #debugLog > MAX_LOG then table.remove(debugLog, 1) end
     end
 
-    -- Which sides of a block you can really hit. Goes cell by cell from your character (not the camera,
-    -- which can look over walls), so one block in the way is always a no
+    -- Is the line free. Goes cell by cell, so one block in the way is always a no
     local function clearLine(from, to)
         local a, b = from / 3, to / 3
         local x, y, z = math.floor(a.X + 0.5), math.floor(a.Y + 0.5), math.floor(a.Z + 0.5)
@@ -22380,22 +22885,26 @@ run(function()
     local manyPoints = makePoints({0, 0.45, -0.45, 0.95, -0.95, 1.45, -1.45})
     -- Sides the server just refused, so the next hit tries another one
     local refused = {}
+    -- Bed hits refused in a row. One no is often just timing, so it takes a few before digging around it
+    local bedRefusals = 0
 
     local function sideKey(cell, normal)
         return cell.X..','..cell.Y..','..cell.Z..','..normal.X..','..normal.Y..','..normal.Z
     end
 
-    -- Every open side of this spot in reach, best first. Empty means it's behind something
-    local function getOpenSides(cell, points)
+    -- Every open side of this spot in reach that your camera can see, best first. Empty means it's
+    -- behind something. fromBody looks from your head and body instead
+    local function getOpenSides(cell, points, fromBody)
         local found = {}
         if not entitylib.isAlive then return found end
         local root = entitylib.character.RootPart.Position
         local head = entitylib.character.Head and entitylib.character.Head.Position or root
         if (cell - root).Magnitude > RangeSetting.Value then return found end
+        local eyes = fromBody and {head, root} or {gameCamera.CFrame.Position}
         for _, side in sides do
             local normal = side.Unit
             if getPlacedBlock(cell + side) then continue end
-            for _, eye in {head, root} do
+            for _, eye in eyes do
                 -- Has to face you
                 if (eye - (cell + normal * 1.5)):Dot(normal) <= 0 then continue end
                 local across = normal.Y ~= 0 and Vector3.new(1, 0, 0) or Vector3.new(0, 1, 0)
@@ -22437,11 +22946,16 @@ run(function()
         local handler = bedwars.BlockController:getHandlerRegistry():getHandler(bed.Name)
         local positions = handler and handler:getContainedPositions(bed) or {bedwars.BlockController:getBlockPosition(bed.Position)}
         local best
-        for _, gridPos in positions do
-            local side = getOpenSides(gridPos * 3, manyPoints)[1]
-            if side and (not best or (best.Refused and not side.Refused) or (best.Refused == side.Refused and side.Angle > best.Angle)) then
-                best = side
+        -- Camera first. Your body is only the backup, for when you stand on the bed and the camera is
+        -- stuck behind a block. Both need a free line, so neither goes through a wall
+        for _, fromBody in {false, true} do
+            for _, gridPos in positions do
+                local side = getOpenSides(gridPos * 3, manyPoints, fromBody)[1]
+                if side and (not best or (best.Refused and not side.Refused) or (best.Refused == side.Refused and side.Angle > best.Angle)) then
+                    best = side
+                end
             end
+            if best and not best.Refused then break end
         end
         return best
     end
@@ -22584,7 +23098,13 @@ run(function()
             if result == 'cancelled' then
                 -- Try a different side next
                 refused[sideKey(side.Cell, side.Normal)] = tick() + 1
+                if block.Name == 'bed' then
+                    bedRefusals += 1
+                end
                 return
+            end
+            if block.Name == 'bed' then
+                bedRefusals = 0
             end
 
             if EffectsOn.Enabled then
@@ -22875,6 +23395,7 @@ run(function()
                     bedVis = bedSide ~= nil
                     if bedVis and not lastBedVis then
                         table.clear(refused)
+                        bedRefusals = 0
                         bedSide.Refused = false
                     end
                     lastBedVis = bedVis
@@ -22883,7 +23404,7 @@ run(function()
                         dbg('[KD] bed=' .. bestBed.Name .. ' dist=' .. math.floor(dist) .. ' visible=' .. tostring(bedVis) .. ' failCD=' .. tostring(bedSide and bedSide.Refused or false))
                     end
 
-                    if bedVis and (not bedSide.Refused or not BreakerFallback.Enabled) then
+                    if bedVis and (not bedSide.Refused or bedRefusals < 4 or not BreakerFallback.Enabled) then
                         store._routePositions = nil
                         store._routeAnchor = nil
                         store._lockedDefenseBlock = nil
