@@ -31677,7 +31677,8 @@ run(function()
 	local SaveProof
 	local Webhook
 	local LiveStats
-	local statsLabel
+	local statsFrame
+	local statsColumns = {}
 	local request = request or http_request or (syn and syn.request)
 	local watched = {}
 	local report = {}
@@ -31711,7 +31712,7 @@ run(function()
 	local function getData(plr)
 		local data = watched[plr]
 		if not data then
-			data = {Trail = {}, Clues = {}, Hits = {}, Victims = {}, Stamps = {}, Run = {}, Gaps = {}, Ranges = {}, Total = 0, Level = 0, LastHit = 0}
+			data = {Trail = {}, Clues = {}, Hits = {}, Victims = {}, Stamps = {}, Run = {}, Gaps = {}, Ranges = {}, Total = 0, Exact = 0, Level = 0, LastHit = 0}
 			watched[plr] = data
 		end
 		return data
@@ -31742,30 +31743,106 @@ run(function()
 		return #list > 0 and total / #list or nil
 	end
 
-	-- Everyone's numbers, fastest hits first
+	-- Everyone's numbers, worst first
 	local function getStats()
 		local list = {}
 		for plr, data in watched do
-			if plr ~= lplr and data.Total >= 3 then
+			if plr ~= lplr and (data.Total >= 3 or data.Level > 0) then
 				local gap = #data.Gaps >= 3 and average(data.Gaps)
 				local far = 0
 				for _, range in data.Ranges do
 					far = math.max(far, range)
 				end
 				table.insert(list, {
+					Name = plr.DisplayName,
+					Team = isTeammate(plr),
 					Pace = gap and 10 / gap or 0,
-					Text = string.format('%s%s: %s, range %.1f (max %.1f), %d hits%s', isTeammate(plr) and '[TEAM] ' or '', plr.DisplayName, gap and string.format('%.1f hits/10s', 10 / gap) or 'hit speed ?', average(data.Ranges) or 0, far, data.Total, data.Level == 2 and '  CHEATING?' or data.Level == 1 and '  sus' or '')
+					Best = data.BestGap and 10 / data.BestGap or 0,
+					Range = average(data.Ranges) or 0,
+					Far = far,
+					Hits = data.Total,
+					Exact = data.Exact,
+					Level = data.Level
 				})
 			end
 		end
 		table.sort(list, function(a, b)
-			return a.Pace > b.Pace
+			if a.Level ~= b.Level then
+				return a.Level > b.Level
+			end
+			return math.max(a.Best, a.Pace) > math.max(b.Best, b.Pace)
 		end)
+		return list
+	end
+
+	local function getStatLines()
 		local lines = {}
-		for _, v in list do
-			table.insert(lines, v.Text)
+		for _, v in getStats() do
+			table.insert(lines, string.format('%s%s: %.1f hits/10s (fastest 5 in a row %.1f), range %.1f (max %.1f), %d hits (%d with server time)%s', v.Team and '[TEAM] ' or '', v.Name, v.Pace, v.Best, v.Range, v.Far, v.Hits, v.Exact, v.Level == 2 and '  CHEATING?' or v.Level == 1 and '  sus' or ''))
 		end
 		return lines
+	end
+
+	local function makeStats()
+		statsFrame = Instance.new('Frame')
+		statsFrame.Size = UDim2.fromOffset(430, 0)
+		statsFrame.AutomaticSize = Enum.AutomaticSize.Y
+		statsFrame.Position = UDim2.new(0, 10, 0.45, 0)
+		statsFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+		statsFrame.BackgroundTransparency = 0.2
+		statsFrame.BorderSizePixel = 0
+		statsFrame.Visible = false
+		statsFrame.Parent = vape.gui
+		local corner = Instance.new('UICorner')
+		corner.CornerRadius = UDim.new(0, 6)
+		corner.Parent = statsFrame
+		for i, column in {{10, 140}, {155, 80}, {240, 90}, {335, 90}} do
+			local label = Instance.new('TextLabel')
+			label.Position = UDim2.fromOffset(column[1], 6)
+			label.Size = UDim2.fromOffset(column[2], 0)
+			label.AutomaticSize = Enum.AutomaticSize.Y
+			label.BackgroundTransparency = 1
+			label.TextColor3 = Color3.new(1, 1, 1)
+			label.TextXAlignment = Enum.TextXAlignment.Left
+			label.TextYAlignment = Enum.TextYAlignment.Top
+			label.TextSize = 14
+			label.LineHeight = 1.2
+			label.Font = Enum.Font.Gotham
+			label.RichText = true
+			label.Text = ''
+			label.Parent = statsFrame
+			statsColumns[i] = label
+		end
+		local padding = Instance.new('UIPadding')
+		padding.PaddingBottom = UDim.new(0, 8)
+		padding.Parent = statsFrame
+	end
+
+	local function paint(text, color)
+		return '<font color="'..color..'">'..text..'</font>'
+	end
+
+	local function updateStats()
+		local list = LiveStats.Enabled and getStats() or {}
+		statsFrame.Visible = #list > 0
+		if #list == 0 then return end
+		local columns = {{paint('PLAYER', '#999999')}, {paint('HITS/10S', '#999999')}, {paint('RANGE', '#999999')}, {paint('STATUS', '#999999')}}
+		for i = 1, math.min(#list, 8) do
+			local v = list[i]
+			local name = #v.Name > 15 and v.Name:sub(1, 14)..'..' or v.Name
+			name = name:gsub('&', '&amp;'):gsub('<', '&lt;'):gsub('>', '&gt;')
+			table.insert(columns[1], v.Team and paint(name, '#66b3ff') or name)
+			-- The fastest streak says more than the average, since everyone stops hitting between fights
+			local speed = math.max(v.Best, v.Pace)
+			local text = speed > 0 and string.format('%.1f', speed) or '-'
+			table.insert(columns[2], speed > 34.2 and paint(text, '#ff5555') or text)
+			text = v.Range > 0 and string.format('%.1f / %.1f', v.Range, v.Far) or '-'
+			table.insert(columns[3], v.Range > 15.4 and paint(text, '#ff5555') or text)
+			table.insert(columns[4], v.Level == 2 and paint('CHEATING?', '#ff5555') or v.Level == 1 and paint('sus', '#ffaa33') or paint('looks ok', '#66dd66'))
+		end
+		for i, label in statsColumns do
+			label.Text = table.concat(columns[i], '\n')
+		end
 	end
 
 	local function save()
@@ -31775,7 +31852,7 @@ run(function()
 				makefolder('Coo/cheaters')
 			end
 			reportPath = reportPath or 'Coo/cheaters/'..os.date('%Y-%m-%d %H-%M-%S')..'.txt'
-			writefile(reportPath, 'PLAYERS (a normal sword tops out near 33 hits/10s)\n'..table.concat(getStats(), '\n')..'\n\nCLUES\n'..table.concat(report, '\n'))
+			writefile(reportPath, 'PLAYERS (a normal sword tops out near 33 hits/10s)\n'..table.concat(getStatLines(), '\n')..'\n\nCLUES\n'..table.concat(report, '\n'))
 		end)
 	end
 
@@ -31960,34 +32037,66 @@ run(function()
 		local stamp, best
 		for _, v in watched[victim].Stamps do
 			local off = math.abs(v.Time - hitTime)
-			if off < 0.1 and (not best or off < best) then
+			if off < 0.15 and (not best or off < best) then
 				stamp, best = v.Stamp, off
 			end
 		end
-		if not stamp then return end
-		local gap = stamp - (data.LastStamp or 0)
-		if gap < 0.05 then return end
-		data.LastStamp = stamp
+		-- No server time for this hit: use when we heard it. That wobbles with ping, so it needs a longer row
+		local exact = stamp ~= nil
+		local gap = exact and data.LastStamp and stamp - data.LastStamp or hitTime - (data.LastHeard or 0)
+		if exact and data.LastStamp and gap < 0.05 then return end
+		exact = exact and data.LastStamp ~= nil
+		if not exact and gap < 0.05 then return end
+		data.LastStamp, data.LastHeard = stamp, hitTime
+		if stamp then
+			data.Exact += 1
+		end
 
 		local speed = tonumber(weapon.sword.attackSpeed) or 0.3
 		local fury = plr.Character and plr.Character:GetAttribute('StatusEffect_fury_potion')
-		if data.Hand == 'frosty_hammer' or (data.SwordName or ''):find('scissor') or fury or gap > speed * 1.4 then
+		if data.Hand == 'frosty_hammer' or (data.SwordName or ''):find('scissor') or fury then
 			table.clear(data.Run)
 			return
 		end
-		table.insert(data.Gaps, gap)
-		if #data.Gaps > 20 then
-			table.remove(data.Gaps, 1)
+		-- Lag holds hits back and then drops them on us together, so that row can't be trusted
+		if not exact and gap < 0.15 then
+			table.clear(data.Run)
+			return
 		end
-		table.insert(data.Run, gap)
-		if #data.Run >= 5 then
-			local mean = average(data.Run)
-			if mean < speed * 0.972 then
-				addClue(plr, 'hitreg', 2.5, string.format('5 hits in a row every %.3fs, the sword needs %.3fs (%.1f hits per 10s)', mean, speed, 10 / mean))
-				table.clear(data.Run)
-			else
-				table.remove(data.Run, 1)
+		if gap < 1 then
+			table.insert(data.Gaps, gap)
+			if #data.Gaps > 20 then
+				table.remove(data.Gaps, 1)
 			end
+		end
+		if gap > speed * 1.4 then
+			table.clear(data.Run)
+			return
+		end
+		table.insert(data.Run, {Gap = gap, Exact = exact})
+		if #data.Run > 10 then
+			table.remove(data.Run, 1)
+		end
+		local function getMean(count, needExact)
+			if #data.Run < count then return end
+			local total = 0
+			for i = #data.Run - count + 1, #data.Run do
+				if needExact and not data.Run[i].Exact then return end
+				total += data.Run[i].Gap
+			end
+			return total / count
+		end
+		local mean, count = getMean(5, true), 5
+		local limit = speed * 0.972
+		if not mean then
+			mean, count = getMean(10, false), 10
+			limit = speed * 0.95
+		end
+		if not mean then return end
+		data.BestGap = math.min(data.BestGap or mean, mean)
+		if mean < limit then
+			addClue(plr, 'hitreg', 2.5, string.format('%d hits in a row every %.3fs, the sword needs %.3fs (%.1f hits per 10s)', count, mean, speed, 10 / mean))
+			table.clear(data.Run)
 		end
 	end
 
@@ -32293,19 +32402,7 @@ run(function()
 					watched[plr] = nil
 				end))
 				local nextTrail, nextMove, nextStats, nextSave, nextBeds = 0, 0, 0, 0, 0
-				statsLabel = Instance.new('TextLabel')
-				statsLabel.Size = UDim2.fromOffset(420, 0)
-				statsLabel.AutomaticSize = Enum.AutomaticSize.Y
-				statsLabel.Position = UDim2.new(0, 10, 0.45, 0)
-				statsLabel.BackgroundColor3 = Color3.new()
-				statsLabel.BackgroundTransparency = 0.5
-				statsLabel.TextColor3 = Color3.new(1, 1, 1)
-				statsLabel.TextXAlignment = Enum.TextXAlignment.Left
-				statsLabel.TextSize = 14
-				statsLabel.Font = Enum.Font.Gotham
-				statsLabel.Text = ''
-				statsLabel.Visible = false
-				statsLabel.Parent = vape.gui
+				makeStats()
 				CheatDetector:Clean(runService.Heartbeat:Connect(function()
 					local now = os.clock()
 					local doTrail, doMove = now >= nextTrail, now >= nextMove
@@ -32359,9 +32456,7 @@ run(function()
 					end
 					if now >= nextStats then
 						nextStats = now + 0.5
-						local lines = LiveStats.Enabled and getStats() or {}
-						statsLabel.Visible = #lines > 0
-						statsLabel.Text = table.concat(lines, '\n', 1, math.min(#lines, 8))
+						updateStats()
 					end
 					if now >= nextSave then
 						nextSave = now + 20
@@ -32372,9 +32467,10 @@ run(function()
 				end))
 			else
 				save()
-				if statsLabel then
-					statsLabel:Destroy()
-					statsLabel = nil
+				if statsFrame then
+					statsFrame:Destroy()
+					statsFrame = nil
+					table.clear(statsColumns)
 				end
 				table.clear(watched)
 				table.clear(beds)
@@ -32402,7 +32498,7 @@ run(function()
 	LiveStats = CheatDetector:CreateToggle({
 		Name = 'Live stats',
 		Default = true,
-		Tooltip = 'Shows how fast everyone hits and from how far, fastest first.\nA normal sword tops out near 33 hits per 10 seconds.'
+		Tooltip = 'Shows how fast everyone hits and from how far (average / max).\nRed is more than a normal sword can do. Blue names are your team.'
 	})
 	SaveProof = CheatDetector:CreateToggle({
 		Name = 'Save proof',
