@@ -31971,7 +31971,31 @@ run(function()
 		send(message..'\nLast clue: '..text)
 	end
 
-	-- Roblox asks before it keeps a video, so save them all up and ask one time
+	local function logClip(text)
+		table.insert(report, os.date('%H:%M:%S')..'  ['..text..']')
+	end
+
+	-- Puts the video straight on your computer. This is what Roblox's own save button uses, and normal
+	-- scripts can't call it, so it needs an executor that has setthreadidentity
+	local function saveToDisk(clip)
+		local old = getthreadidentity and getthreadidentity()
+		if setthreadidentity then
+			pcall(setthreadidentity, 8)
+		end
+		local hasPath, path = pcall(function()
+			return clip.Video.FilePath
+		end)
+		local ok, problem = pcall(function()
+			captureService:SaveVideoCaptureToExternalStorage(clip.Video)
+		end)
+		if setthreadidentity and old then
+			pcall(setthreadidentity, old)
+		end
+		logClip('video '..clip.Number..(ok and ' sent to your computer' or ' could not go to your computer: '..tostring(problem))..', file: '..(hasPath and tostring(path) or 'unknown'))
+		return ok
+	end
+
+	-- For clips that couldn't go straight to the computer. Roblox asks before it keeps those, so ask one time
 	local function offerClips()
 		if #clips == 0 then return end
 		local list = clips
@@ -31980,18 +32004,22 @@ run(function()
 		for _, clip in list do
 			table.insert(videos, clip.Video)
 		end
-		local ok = pcall(function()
+		local ok, problem = pcall(function()
 			captureService:PromptSaveCapturesToGallery(videos, function(results)
 				local saved = 0
-				for _, accepted in results or {} do
+				for _, accepted in type(results) == 'table' and results or {} do
 					if accepted then
 						saved += 1
 					end
 				end
+				logClip('gallery saved '..saved..' of '..#videos)
+				save()
 				notif('CheatDetector', saved > 0 and saved..' clips saved. Press Esc and open Captures to see them' or 'No clips were saved', 10, saved > 0 and nil or 'warning')
 			end)
 		end)
 		if not ok then
+			logClip('gallery error: '..tostring(problem))
+			save()
 			notif('CheatDetector', 'Roblox would not save the clips', 8, 'warning')
 		end
 	end
@@ -32014,9 +32042,18 @@ run(function()
 		currentClip = clip
 		stopWanted = false
 		local ok, started = pcall(function()
-			return captureService:StartVideoCaptureAsync(function(_, video)
+			return captureService:StartVideoCaptureAsync(function(result, video)
+				logClip('video '..clip.Number..' ended after '..math.floor(os.clock() - clip.Started)..'s: '..tostring(result))
+				local onDisk = false
 				if video then
 					clip.Video = video
+					onDisk = saveToDisk(clip)
+					if onDisk then
+						notif('CheatDetector', 'Clip '..clip.Number..' was sent to your computer', 5)
+					end
+				end
+				save()
+				if video and not onDisk then
 					table.insert(clips, clip)
 					-- 60 clips is half an hour. Drop the oldest one that has nothing in it
 					if #clips > 60 then
@@ -32127,7 +32164,7 @@ run(function()
 			end
 		end
 		-- No sword reaches this far, so it's a kit ability or a teleport
-		if gap > 40 then return end
+		if gap > 30 then return end
 		local data = getData(attacker)
 		local reach = tonumber(weapon.sword.attackRange) or 14.4
 		local range = average(distances)
