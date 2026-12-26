@@ -31683,8 +31683,13 @@ run(function()
 	local report = {}
 	local reportPath
 	local banner
+	local BedNuke
+	local beds = {}
+	local blockChanges = {}
 	local groundRay = RaycastParams.new()
 	groundRay.FilterType = Enum.RaycastFilterType.Exclude
+	local airRay = RaycastParams.new()
+	airRay.FilterType = Enum.RaycastFilterType.Exclude
 
 	-- max: the most points one kind of clue can give, so weak clues can't call someone a cheater alone
 	local clues = {
@@ -31694,6 +31699,9 @@ run(function()
 		rate = {name = 'Never misses a swing', max = 2.5},
 		multi = {name = 'Hits many people at once', max = 5},
 		swap = {name = 'Fast hits', max = 5},
+		nuke = {name = 'Bed nuke', max = 8},
+		nukeweak = {name = 'Breaks without seeing it', max = 2},
+		dig = {name = 'Breaks through blocks', max = 5},
 		fly = {name = 'Floating', max = 4},
 		speed = {name = 'Speed', max = 4},
 		behind = {name = 'Hits without looking', max = 3}
@@ -32033,11 +32041,200 @@ run(function()
 		end
 	end
 
+	local blockSides = {Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 1, 0), Vector3.new(0, -1, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1)}
+
+	-- Drills and scythes really can break blocks behind other blocks, so they don't count
+	local function hasTool(data, now)
+		local name = data.Hand or ''
+		if name:find('multi') or name:find('drill') or name:find('scythe') then
+			return false
+		end
+		local meta = bedwars.ItemMeta[name]
+		return meta ~= nil and meta.breakBlock ~= nil or now - (data.ToolUntil or 0) < 0.4
+	end
+
+	-- Only a full solid block hides what is behind it. Slabs, fences and see-through ones don't
+	local function isCover(cell)
+		local block = getPlacedBlock(cell * 3)
+		if block then
+			local size = block:IsA('BasePart') and block.Size
+			return size and math.min(size.X, size.Y, size.Z) >= 2.9 and not block:HasTag('block:no-collision')
+		end
+		return false
+	end
+
+	local function changedNear(cells, from)
+		for _, change in blockChanges do
+			if change.Time >= from then
+				local own, near = false, false
+				for _, cell in cells do
+					local distance = (cell - change.Cell).Magnitude
+					own = own or distance < 0.1
+					near = near or distance < 1.1
+				end
+				if near and not own then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	-- Gives back every side you could hit it from. None means it is covered all the way around
+	local function getOpenCells(cells)
+		local open = {}
+		for _, cell in cells do
+			for _, side in blockSides do
+				local next = cell + side
+				local own = false
+				for _, other in cells do
+					own = own or (other - next).Magnitude < 0.1
+				end
+				if not own and not isCover(next) then
+					-- The floor under a bed can be part of the map instead of a block
+					if side.Y ~= -1 or not workspace:Raycast(cell * 3, Vector3.new(0, -3, 0), groundRay) then
+						table.insert(open, next)
+					end
+				end
+			end
+		end
+		return open
+	end
+
+	-- Closest this player got to it around that moment, and if they could see an open side
+	local function getView(plr, cells, open, hitTime)
+		local closest, seen = math.huge, false
+		local trail = getRecent(plr, hitTime - 0.4)
+		if #trail < 6 then return end
+		for i, point in trail do
+			for _, cell in cells do
+				closest = math.min(closest, (point.Position - cell * 3).Magnitude)
+			end
+			if not seen and i % 3 == 1 then
+				for _, cell in open do
+					if not isBlocked(point.Position + Vector3.new(0, 1.5, 0), cell * 3) then
+						seen = true
+						break
+					end
+				end
+			end
+		end
+		return closest, seen
+	end
+
+	local function judgeBed(plr, bed, hitTime, broke)
+		local data = watched[plr]
+		if not CheatDetector.Enabled or not BedNuke.Enabled or not data then return end
+		-- Breaking it is also a hit, so don't count the same moment twice
+		if data.NukeAt and math.abs(hitTime - data.NukeAt) < 0.1 then return end
+		-- Cover that just got broken or put back means it could have been open when they hit it
+		if changedNear(bed.Cells, hitTime - 0.6) then return end
+		local open = getOpenCells(bed.Cells)
+		local closest, seen = getView(plr, bed.Cells, open, hitTime)
+		if not closest then return end
+		local owner = tostring(bed.Team) == tostring(lplr:GetAttribute('Team')) and 'YOUR bed' or 'a bed'
+		local action = broke and 'broke ' or 'hit '
+		if #open == 0 then
+			data.NukeAt = hitTime
+			addClue(plr, 'nuke', broke and 3 or 2, action..owner..' while it was fully covered by blocks')
+		elseif closest > 22.5 then
+			data.NukeAt = hitTime
+			addClue(plr, 'nuke', 2, string.format('%s%s from %.1f studs, normal is 18', action, owner, closest))
+		elseif not seen then
+			data.NukeAt = hitTime
+			addClue(plr, 'nukeweak', 0.5, action..owner..' with blocks in the way')
+		end
+	end
+
+	-- The game doesn't say who hit a bed, only who broke it. So only blame someone when nobody else could have done it
+	local function onBedHit(bed)
+		local now = os.clock()
+		local suspect
+		for _, plr in playersService:GetPlayers() do
+			local root = plr.Character and plr.Character.PrimaryPart
+			if root and tostring(plr:GetAttribute('Team')) ~= tostring(bed.Team) and (root.Position - bed.Cells[1] * 3).Magnitude < 36 then
+				if plr == lplr or hasTool(getData(plr), now) then
+					if suspect then return end
+					suspect = plr
+				end
+			end
+		end
+		if suspect and suspect ~= lplr then
+			task.delay(0.25, judgeBed, suspect, bed, now, false)
+		end
+	end
+
+	local function scanBeds()
+		for bed in beds do
+			if not bed.Parent then
+				-- Kept a little longer, since the break message can come after the bed is gone
+				beds[bed].GoneAt = beds[bed].GoneAt or os.clock()
+				if os.clock() - beds[bed].GoneAt > 5 then
+					beds[bed] = nil
+				end
+			end
+		end
+		for _, bed in collectionService:GetTagged('bed') do
+			if beds[bed] or not bed.Parent then continue end
+			local cell = bedwars.BlockController:getBlockPosition(bed.Position)
+			local health = bedwars.BlockController:getStore():getBlockData(cell)
+			if not health then continue end
+			local handler = bedwars.BlockController:getHandlerRegistry():getHandler(bed.Name)
+			local info = {Cells = handler and handler:getContainedPositions(bed) or {cell}, Team = bed:GetAttribute('TeamId')}
+			beds[bed] = info
+			for object, name in {[health] = 'Health', [bed] = 'BedPlatingAmount'} do
+				local last = tonumber(object:GetAttribute(name)) or math.huge
+				CheatDetector:Clean(object:GetAttributeChangedSignal(name):Connect(function()
+					local value = tonumber(object:GetAttribute(name))
+					if value and value < last then
+						onBedHit(info)
+					end
+					last = value or last
+				end))
+			end
+		end
+	end
+
+	local function onBedBreak(event)
+		local plr = event.player
+		if not plr or plr == lplr or not event.brokenBedTeam then return end
+		local now = os.clock()
+		if not hasTool(getData(plr), now) then return end
+		for _, bed in beds do
+			if tostring(bed.Team) == tostring(event.brokenBedTeam.id) then
+				task.delay(0.25, judgeBed, plr, bed, now, true)
+			end
+		end
+	end
+
+	local function onBlockChange(event, broke)
+		local cell = event.blockRef.blockPosition
+		local now = os.clock()
+		while blockChanges[1] and now - blockChanges[1].Time > 1.5 do
+			table.remove(blockChanges, 1)
+		end
+		table.insert(blockChanges, {Time = now, Cell = cell})
+		local plr = event.player
+		if not broke or not BedNuke.Enabled or typeof(plr) ~= 'Instance' or plr == lplr or not hasTool(getData(plr), now) then return end
+		task.delay(0.25, function()
+			local data = watched[plr]
+			if not CheatDetector.Enabled or not data or changedNear({cell}, now - 0.6) or #getOpenCells({cell}) > 0 then return end
+			-- TNT breaks a lot at once
+			for _, change in blockChanges do
+				if math.abs(change.Time - now) < 0.15 and change.Cell ~= cell and (change.Cell - cell).Magnitude < 7 then return end
+			end
+			addClue(plr, 'dig', 1.5, 'broke a block that had blocks on every side')
+		end)
+	end
+
 	local function watchHand(data, char, now)
 		local hand = char:FindFirstChild('PublicHandInvItem') or char:FindFirstChild('HandInvItem')
 		local tool = hand and hand.Value
 		local name = tool and tool.Name
 		if name == data.Hand then return end
+		if hasTool(data, now) then
+			data.ToolUntil = now
+		end
 		data.Hand = name
 		local meta = name and bedwars.ItemMeta[name]
 		if meta and meta.sword then
@@ -32060,8 +32257,8 @@ run(function()
 			return
 		end
 		local velocity = root.AssemblyLinearVelocity
-		groundRay.FilterDescendantsInstances = {char, gameCamera}
-		if velocity.Y > -6 and not workspace:Raycast(root.Position, Vector3.new(0, -14, 0), groundRay) then
+		airRay.FilterDescendantsInstances = {char, gameCamera}
+		if velocity.Y > -6 and not workspace:Raycast(root.Position, Vector3.new(0, -14, 0), airRay) then
 			data.AirSince = data.AirSince or now
 			if now - data.AirSince > 3 then
 				data.AirSince = nil
@@ -32087,10 +32284,15 @@ run(function()
 		Function = function(callback)
 			if callback then
 				CheatDetector:Clean(vapeEvents.EntityDamageEvent.Event:Connect(onDamage))
+				CheatDetector:Clean(vapeEvents.BedwarsBedBreak.Event:Connect(onBedBreak))
+				CheatDetector:Clean(vapeEvents.BreakBlockEvent.Event:Connect(function(event)
+					onBlockChange(event, true)
+				end))
+				CheatDetector:Clean(vapeEvents.PlaceBlockEvent.Event:Connect(onBlockChange))
 				CheatDetector:Clean(playersService.PlayerRemoving:Connect(function(plr)
 					watched[plr] = nil
 				end))
-				local nextTrail, nextMove, nextStats, nextSave = 0, 0, 0, 0
+				local nextTrail, nextMove, nextStats, nextSave, nextBeds = 0, 0, 0, 0, 0
 				statsLabel = Instance.new('TextLabel')
 				statsLabel.Size = UDim2.fromOffset(420, 0)
 				statsLabel.AutomaticSize = Enum.AutomaticSize.Y
@@ -32144,6 +32346,17 @@ run(function()
 							end
 						end
 					end
+					if now >= nextBeds then
+						nextBeds = now + 2
+						groundRay.FilterDescendantsInstances = {gameCamera}
+						for _, plr in playersService:GetPlayers() do
+							if plr.Character then
+								groundRay:AddToFilter(plr.Character)
+							end
+						end
+						groundRay:AddToFilter(collectionService:GetTagged('bed'))
+						scanBeds()
+					end
 					if now >= nextStats then
 						nextStats = now + 0.5
 						local lines = LiveStats.Enabled and getStats() or {}
@@ -32164,6 +32377,8 @@ run(function()
 					statsLabel = nil
 				end
 				table.clear(watched)
+				table.clear(beds)
+				table.clear(blockChanges)
 				table.clear(report)
 				reportPath = nil
 				if banner then
@@ -32178,6 +32393,11 @@ run(function()
 		Name = 'Teammate critical alert',
 		Default = true,
 		Tooltip = 'Big red warning with a sound when it is someone on your team'
+	})
+	BedNuke = CheatDetector:CreateToggle({
+		Name = 'Bed nuke check',
+		Default = true,
+		Tooltip = 'Warns you when someone hits a bed or block that is covered on every side, or from too far away'
 	})
 	LiveStats = CheatDetector:CreateToggle({
 		Name = 'Live stats',
