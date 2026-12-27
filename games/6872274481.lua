@@ -31703,6 +31703,7 @@ run(function()
 	local currentClip
 	local stopWanted = false
 	local recordUntil = 0
+	local clipEndedAt = 0
 	local SpyCam
 	local spyTarget
 	local spyUntil = 0
@@ -31990,11 +31991,24 @@ run(function()
 		logClip('video '..clip.Number..' file: '..(ok and tostring(path) or 'unknown'))
 	end
 
-	-- Roblox asks before it keeps a video in Captures, so save them all up and ask one time
+	-- 'Save Clips.command' writes the time here every 2 seconds while it is open
+	local function isSaverOpen()
+		local ok, time = pcall(function()
+			return tonumber(readfile('Coo/clipsaver.txt'))
+		end)
+		return ok and time ~= nil and math.abs(os.time() - time) < 20
+	end
+
+	-- With Save Clips open every video is already in your Movies folder, so there is nothing to ask.
+	-- Without it, ask one time if Roblox should keep them in Captures
 	local function offerClips()
 		if #clips == 0 then return end
 		local list = clips
 		clips = {}
+		if isSaverOpen() then
+			notif('CheatDetector', #list..' clips are in Movies, CooClips', 8)
+			return
+		end
 		local videos = {}
 		for _, clip in list do
 			table.insert(videos, clip.Video)
@@ -32059,6 +32073,7 @@ run(function()
 				if currentClip == clip then
 					currentClip = nil
 				end
+				clipEndedAt = os.clock()
 				if stopWanted then
 					stopWanted = false
 					offerClips()
@@ -32067,6 +32082,9 @@ run(function()
 		end)
 		if ok and started == Enum.VideoCaptureStartedResult.Success then
 			clipFails = 0
+			if clip.Number == 1 and not isSaverOpen() then
+				notif('CheatDetector', 'Recording, but Save Clips is not open, so the videos may get lost', 12, 'warning')
+			end
 			table.insert(report, os.date('%H:%M:%S')..'  [video '..clip.Number..' started]')
 		else
 			if currentClip == clip then
@@ -32090,8 +32108,8 @@ run(function()
 			elseif not playing then
 				stopClip()
 			end
-		elseif wanted and clipFails < 3 and not store.KillauraTarget then
-			-- Starting a video can freeze the game for a moment, so never do it in the middle of a fight
+		elseif wanted and clipFails < 3 and (not store.KillauraTarget or now - clipEndedAt > 3) then
+			-- Starting a video can freeze the game for a moment, so wait up to 3 seconds for a break in the fight
 			task.spawn(startClip)
 		elseif not playing then
 			-- Never ask in the middle of a match
@@ -32680,12 +32698,12 @@ run(function()
 	RecordVideo = CheatDetector:CreateToggle({
 		Name = 'Record video',
 		Default = true,
-		Tooltip = 'Records your screen while SpyCam is on and right after someone gets flagged.\nAsks to save it when the match ends. Roblox mutes voice chat while it records.'
+		Tooltip = 'Records your screen with the Roblox recorder. Keep Save Clips open to get the videos.\nRoblox mutes voice chat while it records.'
 	})
 	WholeMatch = CheatDetector:CreateToggle({
-		Name = 'Record whole match',
-		Default = false,
-		Tooltip = 'Records the entire match. This can lag.'
+		Name = 'Record entire match',
+		Default = true,
+		Tooltip = 'Records everything from start to end by itself. Never moves your camera.\nTurn it off if it lags, then it only records after someone gets flagged.'
 	})
 	SaveProof = CheatDetector:CreateToggle({
 		Name = 'Save proof',
