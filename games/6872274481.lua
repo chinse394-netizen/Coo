@@ -28455,6 +28455,14 @@ run(function()
 					end
 					return #backupTimes
 				end
+				-- Real hit times from each fight, saved to Coo/kalog.txt so lost hits can be tracked down
+				local logLines, logFights, logAt = {}, {}, 0
+				local function logHit(kind, time)
+					if #logLines < 600 then
+						table.insert(logLines, string.format('%s%.4f', kind, time % 10000))
+						logAt = os.clock()
+					end
+				end
 				-- Smoothed frame time and ping, used to send each hit early by the right amount.
 				local frameDt = 1 / 60
 				local pingAhead = 0.035
@@ -28619,6 +28627,9 @@ run(function()
 					if not char then return end
 					Killaura:Clean(char:GetAttributeChangedSignal('LastSwordHitTime'):Connect(function()
 						local stamp = tonumber(char:GetAttribute('LastSwordHitTime'))
+						if stamp then
+							logHit('T', stamp)
+						end
 						if not ExactTiming.Enabled or not stamp or stamp <= lastStamp or math.abs(stamp - workspace:GetServerTimeNow()) > 1.5 then return end
 						lastStamp = stamp
 						if not useStamps then
@@ -28659,6 +28670,7 @@ run(function()
 				local heardConn = vapeEvents.EntityDamageEvent.Event:Connect(function(event)
 					-- 0 is a sword hit
 					if event.damageType == 0 and event.fromEntity == lplr.Character and typeof(event.entityInstance) == 'Instance' then
+						logHit('H', workspace:GetServerTimeNow())
 						swordHeard[event.entityInstance] = {Time = workspace:GetServerTimeNow(), Clock = os.clock(), New = true}
 					end
 				end)
@@ -29222,8 +29234,20 @@ run(function()
 										if freshHit and not useStamps then
 											learnDelay(freshHit, gapTicks * tickLen)
 										end
-										-- Send early by the trip plus half a frame, so low FPS does not make hits late.
-										local ahead = tripAhead + frameDt / 2
+										local ahead = tripAhead
+										-- Swings can only go out once a frame, so they used to be up to a frame early or late.
+										-- When the right moment is inside this frame, hold on until exactly then (like catvape)
+										local function waitUntil(moment)
+											local left = moment - serverNow
+											if left > 0 and left < math.min(frameDt * 1.05, 0.055) then
+												local stop = os.clock() + left
+												repeat until os.clock() >= stop
+												serverNow = workspace:GetServerTimeNow()
+											end
+										end
+										if secondAt then
+											waitUntil(secondAt - ahead)
+										end
 										-- Backup event: arrives one frame after the 1st. If the 1st came in a hair early and
 										-- got rejected, this one lands on the next frame and still counts.
 										if secondAt and serverNow >= secondAt - ahead then
@@ -29231,8 +29255,10 @@ run(function()
 											if sendHit() then
 												table.insert(hitSends, serverNow)
 												table.insert(backupTimes, os.clock())
+												logHit('B', serverNow)
 											end
 										end
+										waitUntil(arriveAt - ahead)
 										if serverNow >= arriveAt - ahead then
 											predLast = math.max(stampAt, serverNow + tripAhead)
 											if not Swing.Enabled and not LegitAura.Enabled then
@@ -29255,6 +29281,7 @@ run(function()
 												if #hitSends > 8 then
 													table.remove(hitSends, 1)
 												end
+												logHit('S', serverNow)
 												pendingHit = {char = v.Character, due = backupAt, sent = serverNow}
 												store.attackReach = (delta.Magnitude * 100) // 1 / 100
 												store.attackReachUpdate = tick() + 1
@@ -29373,6 +29400,17 @@ run(function()
 							lastErrorWarn = os.clock()
 							warn('[KillauraV2] ' .. tostring(err))
 						end
+					end
+
+					if #logLines > 0 and os.clock() - logAt > 2 then
+						if #logLines > 20 and writefile then
+							table.insert(logFights, string.format('%s fps %.0f ping %.0f trip %.4f spread %.4f exact %s used %s all %s fast %s range %.1f\n%s', os.date('%H:%M:%S'), 1 / frameDt, pingAhead * 2000, tripAhead, tripSpread, tostring(ExactTiming.Enabled), tostring(useStamps), tostring(stampsAll), tostring(FastHits.Enabled), AttackRange.Value, table.concat(logLines, ' ')))
+							if #logFights > 8 then
+								table.remove(logFights, 1)
+							end
+							pcall(writefile, 'Coo/kalog.txt', table.concat(logFights, '\n\n'))
+						end
+						table.clear(logLines)
 					end
 
 					task.wait(1 / math.clamp((kaBuiltIn() and 120 or UpdateRate.Value) * 4, 240, 1000))
