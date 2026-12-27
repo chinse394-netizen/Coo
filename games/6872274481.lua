@@ -28988,8 +28988,10 @@ run(function()
 							end
 							-- People we can really hit come first. Before, someone far away but closer to your aim
 							-- took the only target spot, and the one next to you never got hit
-							local plrs = findTargets(math.min(AttackRange.Value, SwingRange.Value))
-							if #plrs == 0 and SwingRange.Value > AttackRange.Value then
+							-- Capped at what the sword can really reach, so a high Attack range can't bring that back
+							local hitRange = math.min(AttackRange.Value, SwingRange.Value, (tonumber(meta.sword.attackRange) or 14.4) + 0.8)
+							local plrs = findTargets(hitRange)
+							if #plrs == 0 and SwingRange.Value > hitRange then
 								plrs = findTargets(SwingRange.Value)
 							end
 
