@@ -28483,6 +28483,8 @@ run(function()
 				-- Server time of the last swing that really did damage
 				local landedStamp = 0
 				local planGap = 17 / 60
+				-- Longest it lately took to hear about a hit after it landed
+				local hearLag = 0.12
 				local tripAhead = 0.07
 				local delayStep = 0.002
 				local delayCount = 251
@@ -28580,13 +28582,14 @@ run(function()
 					tripSpread = math.sqrt(spread)
 				end
 
-				-- A swing of ours was handled at this exact server time, so learn from the send it most likely was
+				-- A swing of ours was handled at this exact server time. Swings are handled in the order they were
+				-- sent, so it belongs to the oldest one still waiting. Guessing by best fit mixed up a swing with its backup
 				local function learnStamp(stamp)
 					if not delays then return end
 					delayNoise = 0.005
 					local bestIndex, bestFit, bestChances
 					for index, sent in hitSends do
-						if stamp > sent and stamp - sent < 0.6 then
+						if not bestIndex and stamp > sent + 0.003 and stamp - sent < math.max(0.15, pingAhead * 2 + 0.1) then
 							local total, chances = 0, table.create(delayCount, 0)
 							for i = 1, delayCount do
 								local delay = (i - 1) * delayStep
@@ -28671,7 +28674,7 @@ run(function()
 					-- 0 is a sword hit
 					if event.damageType == 0 and event.fromEntity == lplr.Character and typeof(event.entityInstance) == 'Instance' then
 						logHit('H', workspace:GetServerTimeNow())
-						swordHeard[event.entityInstance] = {Time = workspace:GetServerTimeNow(), Clock = os.clock(), New = true}
+						swordHeard[event.entityInstance] = {Time = workspace:GetServerTimeNow(), Clock = os.clock(), Stamp = lastStamp, New = true}
 					end
 				end)
 				local hbConn = runService.Heartbeat:Connect(function(dt)
@@ -29122,31 +29125,22 @@ run(function()
 											if not useStamps then
 												freshHit = heard.Time
 											else
-												-- Which swing did the damage? One at least a full cooldown after the last,
-												-- closest to when we planned it. Swings before that were too early and did nothing
-												for _, stamp in stamps do
-													if stamp > landedStamp + planGap - tickLen * 0.5 and (not freshHit or math.abs(stamp - predLast) < math.abs(freshHit - predLast)) then
-														freshHit = stamp
-													end
-												end
-												if freshHit then
+												-- The time of a swing always gets here just before its damage does
+												if heard.Stamp > landedStamp then
+													freshHit = heard.Stamp
 													landedStamp = freshHit
-													while stamps[1] and stamps[1] <= freshHit do
-														table.remove(stamps, 1)
-													end
+													hearLag = math.max(heard.Time - freshHit, hearLag * 0.97)
 												end
 											end
-											-- The time can show up a moment after the damage does, so give it a little while
-											if freshHit or os.clock() - heard.Clock > 0.1 then
-												heard.New = false
-											end
+											heard.New = false
 										end
 										if freshHit then
 											local off = freshHit - predLast
 											if predLast == 0 then
 												predLast = freshHit
 											elseif useStamps then
-												if math.abs(off) <= tickLen * 3 then
+												-- Unless a newer swing that is late enough to count is already on its way
+												if predLast < freshHit + planGap - tickLen * 0.5 then
 													predLast = freshHit
 												end
 											elseif math.abs(off) <= tickLen * 3 and frameDt < 0.022 then
@@ -29175,7 +29169,7 @@ run(function()
 											elseif heard and heard.Time > pendingHit.due - tickLen * 3 then
 												stampTrust[v.Character] = true
 												pendingHit = nil
-											elseif ResendMiss.Enabled and stampTrust[v.Character] and not secondAt and sentLastMinute() < 285 and serverNow > pendingHit.due + (useStamps and pingAhead + 0.01 or 0) + math.max(0.04, frameDt * 4) then
+											elseif ResendMiss.Enabled and stampTrust[v.Character] and not secondAt and sentLastMinute() < 285 and serverNow > pendingHit.due + (useStamps and hearLag or 0) + math.max(0.04, frameDt * 4) then
 												pendingHit = nil
 												predLast = 0
 												lastRefused = os.clock()
@@ -29213,10 +29207,12 @@ run(function()
 										end
 										planGap = gapTicks * tickLen
 										local stampAt = base + gapTicks * tickLen
-										-- Too early wastes a swing and late only costs a frame, so lean a little late
-										local arriveAt = stampAt - tickLen * 0.5 + (useStamps and 0.004 or 0)
+										local arriveAt = stampAt - tickLen * 0.5 
 										local canBackup = backupsLastMinute() < 75 and sentLastMinute() < 285
-										if not canBackup then
+										if canBackup then
+											-- The backup saves it if this one is too early, so lean a little early
+											arriveAt += useStamps and -0.003 or 0
+										else
 											-- Too early wastes the whole swing and nothing is there to save it, so aim a little later
 											arriveAt += math.clamp(2.2 * math.sqrt(tripSpread ^ 2 + delayNoise ^ 2) - tickLen * 0.5, 0, tickLen)
 										end
@@ -29275,7 +29271,7 @@ run(function()
 											-- Queue a backup one server frame later, but only when this one could be early. The server throws
 											-- out everything past 300 a minute: about 215 real hits, which leaves 75 for backups
 											local backupAt = math.max(arriveAt, serverNow + ahead) + tickLen
-											secondAt = sent and base > 0 and canBackup and (earlyChance(stampAt - tickLen - serverNow) > 0.12 or useStamps and os.clock() - lastRefused < 4) and backupAt or nil
+											secondAt = sent and base > 0 and canBackup and (earlyChance(stampAt - tickLen - serverNow) > 0.12 or useStamps) and backupAt or nil
 											if sent then
 												table.insert(hitSends, serverNow)
 												if #hitSends > 8 then
