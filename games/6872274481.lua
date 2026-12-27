@@ -487,7 +487,7 @@ local kitorder = {
 
 local sortmethods = {
 	Damage = function(a, b)
-		return a.Entity.Character:GetAttribute('LastDamageTakenTime') < b.Entity.Character:GetAttribute('LastDamageTakenTime')
+		return (a.Entity.Character:GetAttribute('LastDamageTakenTime') or 0) < (b.Entity.Character:GetAttribute('LastDamageTakenTime') or 0)
 	end,
 	Threat = function(a, b)
 		return getStrength(a.Entity) > getStrength(b.Entity)
@@ -28425,13 +28425,13 @@ run(function()
 				end
 
 				local nextAttack = 0
-				-- Server time we expect the last hit to land.
+				-- When we expect to hear the last hit land.
 				local predLast = 0
 				-- When the 2nd SwordHit event for the current hit goes out.
 				local secondAt = nil
-				-- The hit we are waiting to see land (the target's damage stamp should move)
+				-- The hit we are waiting to hear land
 				local pendingHit = nil
-				-- Targets whose damage stamp we've seen move after our hit, so a stamp that doesn't move means a miss
+				-- Targets we've heard a hit land on, so not hearing one means a miss
 				local stampTrust = setmetatable({}, {__mode = 'k'})
 				-- Last time you or the target were moving. Standing still uses the plain 36-hit way;
 				-- moving tricks only turn on while moving (and for 0.4s after, so they don't flicker)
@@ -28446,23 +28446,35 @@ run(function()
 					end
 					return #sendTimes
 				end
+				local backupTimes = {}
+				local function backupsLastMinute()
+					local clock = os.clock()
+					while backupTimes[1] and clock - backupTimes[1] > 61 do
+						table.remove(backupTimes, 1)
+					end
+					return #backupTimes
+				end
 				-- Smoothed frame time and ping, used to send each hit early by the right amount.
 				local frameDt = 1 / 60
 				local pingAhead = 0.035
 				local lastPingRead = 0
 
-				-- How long our hits really take to reach the server, learned from the time it stamps on each
-				-- one. Half the ping is only a guess, and being 15ms off costs about 2 hits every 10 seconds.
-				-- Keeps a chance for every delay from 0 to 300ms and sharpens it with each hit that lands.
+				-- BedWars stopped sharing when the server counted each hit, so all timing now runs on when we HEAR
+				-- our hit land. tripAhead is the time from sending a hit to hearing it land. Being 15ms off costs
+				-- about 2 hits every 10 seconds, so it keeps a chance for every delay from 0 to 500ms and
+				-- sharpens it with each hit that lands.
+				local tripAhead = 0.07
 				local delayStep = 0.002
-				local delayCount = 151
-				local delayNoise = 0.0035
+				local delayCount = 251
+				local delayNoise = 0.007
 				local delays
+				-- How unsure we are about tripAhead
+				local tripSpread = 0.012
 				local learnPing
 				local learnedStamp = 0
 				-- Server times of our last sword sends
 				local hitSends = {}
-				-- When the server last told us our sword hit each target
+				-- When we last heard our sword hit land on each target
 				local swordHeard = setmetatable({}, {__mode = 'k'})
 
 				-- Chance that a bell curve lands below z
@@ -28481,7 +28493,8 @@ run(function()
 					for i = 1, delayCount do
 						delays[i] /= total
 					end
-					pingAhead = center
+					tripAhead = center
+					tripSpread = 0.012
 				end
 
 				local function checkPing(ping)
@@ -28490,12 +28503,16 @@ run(function()
 						startDelays(ping)
 					elseif math.abs(ping - learnPing) > 0.02 then
 						-- Your ping really changed, so move with it and learn again from there
-						startDelays(math.clamp(pingAhead + ping - learnPing, 0, 0.3))
+						startDelays(math.clamp(tripAhead + ping - learnPing, 0, 0.5))
 						learnPing = ping
 					end
 				end
 
 				local function learnDelay(stamp, gap)
+					-- Under about 45 FPS we hear hits too late to learn anything, so keep the ping guess
+					if frameDt > 0.022 then return end
+					-- Low FPS makes what we hear less exact
+					delayNoise = math.max(0.007, frameDt * 0.35)
 					local before = learnedStamp
 					learnedStamp = stamp
 					if not delays then return end
@@ -28535,7 +28552,12 @@ run(function()
 						delays[i] /= total
 						mean += (i - 1) * delayStep * delays[i]
 					end
-					pingAhead = mean
+					tripAhead = mean
+					local spread = 0
+					for i = 1, delayCount do
+						spread += ((i - 1) * delayStep - mean) ^ 2 * delays[i]
+					end
+					tripSpread = math.sqrt(spread)
 				end
 
 				-- Chance a hit sent now gets there before this many seconds, so too early to count
@@ -28549,9 +28571,9 @@ run(function()
 				end
 
 				local heardConn = vapeEvents.EntityDamageEvent.Event:Connect(function(event)
-					-- 0 is a sword hit. Fast hits arrows also stamp the target, so those can't be learned from
+					-- 0 is a sword hit
 					if event.damageType == 0 and event.fromEntity == lplr.Character and typeof(event.entityInstance) == 'Instance' then
-						swordHeard[event.entityInstance] = os.clock()
+						swordHeard[event.entityInstance] = {Time = workspace:GetServerTimeNow(), New = true}
 					end
 				end)
 				local hbConn = runService.Heartbeat:Connect(function(dt)
@@ -28985,27 +29007,40 @@ run(function()
 										end
 										-- The server stamps hits on its 1/60s frames, so plan in frames.
 										local tickLen = 1 / 60
-										-- Plan from our last hit. The target's last-damage stamp only counts when it is
-										-- close to ours, so someone else hitting the same target doesn't slow us down.
-										local lastHit = v.Character and tonumber(v.Character:GetAttribute('LastDamageTakenTime')) or 0
-										-- Missed hit check: if our hit should be showing by now but the target's stamp never moved,
-										-- it got rejected, so send the next one right away instead of waiting a whole sword cooldown
+										-- Plan from our last hit, corrected each time we hear one land
+										local heard = v.Character and swordHeard[v.Character]
+										local freshHit = heard and heard.New and heard.Time or nil
+										if freshHit then
+											heard.New = false
+											local off = freshHit - predLast
+											if predLast == 0 then
+												predLast = freshHit
+											elseif math.abs(off) <= tickLen * 3 and frameDt < 0.022 then
+												-- Whole frames off means the server really counted it on another frame.
+												-- What is left over is mostly lag, so only follow a bit of it
+												-- At low FPS we only hear hits on our own slow frames, so frames can't be told apart
+												if frameDt < 0.014 then
+													local frames = math.floor(off / tickLen + 0.5)
+													predLast += frames * tickLen + (off - frames * tickLen) * 0.3
+												else
+													predLast += off * 0.1
+												end
+											end
+										end
+										-- Missed hit check: if we should have heard our hit land by now, it got refused,
+										-- so send the next one right away instead of waiting a whole sword cooldown
 										if pendingHit then
 											if pendingHit.char ~= v.Character then
 												pendingHit = nil
-											elseif lastHit > pendingHit.before + 0.001 then
+											elseif heard and heard.Time > pendingHit.due - tickLen * 3 then
 												stampTrust[v.Character] = true
 												pendingHit = nil
-											elseif ResendMiss.Enabled and moving and stampTrust[v.Character] and not secondAt and sentLastMinute() < 285 and serverNow > pendingHit.due + pingAhead * 2 + 0.05 then
-												-- Only while moving: standing still already gets every hit, and a resend there just delays the next one
+											elseif ResendMiss.Enabled and stampTrust[v.Character] and not secondAt and sentLastMinute() < 285 and serverNow > pendingHit.due + math.max(0.04, frameDt * 4) then
 												pendingHit = nil
-												predLast = lastHit
+												predLast = 0
 											end
 										end
 										local base = predLast
-										if lastHit > 0 and (predLast == 0 or math.abs(lastHit - predLast) <= tickLen * 3) then
-											base = math.max(lastHit, predLast)
-										end
 										local swordSpeed = math.max(tonumber(meta.sword.attackSpeed) or 0, 10 / 34)
 										-- The Adetunde frosty hammer swings at its own speed (0.35s, faster with its SPEED
 										-- upgrade), not the 0.3s sword cooldown. Always time it to that when holding it.
@@ -29037,6 +29072,11 @@ run(function()
 										end
 										local stampAt = base + gapTicks * tickLen
 										local arriveAt = stampAt - tickLen * 0.5
+										local canBackup = backupsLastMinute() < 75 and sentLastMinute() < 285
+										if not canBackup then
+											-- Too early wastes the whole swing and nothing is there to save it, so aim a little later
+											arriveAt += math.clamp(2.2 * math.sqrt(tripSpread ^ 2 + delayNoise ^ 2) - tickLen * 0.5, 0, tickLen)
+										end
 										-- Read ping twice a second: half the round trip is the time a packet takes to reach the server.
 										if now - lastPingRead > 0.5 then
 											lastPingRead = now
@@ -29044,26 +29084,26 @@ run(function()
 												return game:GetService('Stats').Network.ServerStatsItem['Data Ping']:GetValue()
 											end)
 											if okPing and type(pingMs) == 'number' and pingMs > 0 then
-												checkPing(math.clamp(pingMs / 2000, 0, 0.25))
+												pingAhead = math.clamp(pingMs / 2000, 0, 0.25)
+												checkPing(pingAhead * 2)
 											end
 										end
-										-- Our last sword hit just showed up: learn how long it really took to get there
-										if lastHit > learnedStamp and swordHeard[v.Character] and os.clock() - swordHeard[v.Character] < 0.15 then
-											swordHeard[v.Character] = nil
-											learnDelay(lastHit, gapTicks * tickLen)
+										if freshHit then
+											learnDelay(freshHit, gapTicks * tickLen)
 										end
-										-- Send early by one-way ping plus half a frame, so low FPS does not make hits late.
-										local ahead = pingAhead + frameDt / 2
+										-- Send early by the whole trip plus half a frame, so low FPS does not make hits late.
+										local ahead = tripAhead + frameDt / 2
 										-- Backup event: arrives one frame after the 1st. If the 1st came in a hair early and
 										-- got rejected, this one lands on the next frame and still counts.
 										if secondAt and serverNow >= secondAt - ahead then
 											secondAt = nil
 											if sendHit() then
 												table.insert(hitSends, serverNow)
+												table.insert(backupTimes, os.clock())
 											end
 										end
 										if serverNow >= arriveAt - ahead then
-											predLast = math.max(stampAt, serverNow + pingAhead)
+											predLast = math.max(stampAt, serverNow + tripAhead)
 											if not Swing.Enabled and not LegitAura.Enabled then
 												bedwars.SwordController:playSwordEffect(meta, false)
 												if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
@@ -29075,16 +29115,16 @@ run(function()
 												end
 											end
 											local sent = sendHit()
-											-- Queue a backup one server frame later, but only when this one could be early. Doing it
-											-- every time used 420 events a minute, and the server throws out everything past 300
+											-- Queue a backup one server frame later, but only when this one could be early. The server throws
+											-- out everything past 300 a minute: about 215 real hits, which leaves 75 for backups
 											local backupAt = math.max(arriveAt, serverNow + ahead) + tickLen
-											secondAt = sent and base > 0 and sentLastMinute() < 262 and earlyChance(stampAt - tickLen - serverNow) > 0.12 and backupAt or nil
+											secondAt = sent and base > 0 and canBackup and earlyChance(stampAt - tickLen - serverNow) > 0.12 and backupAt or nil
 											if sent then
 												table.insert(hitSends, serverNow)
 												if #hitSends > 8 then
 													table.remove(hitSends, 1)
 												end
-												pendingHit = {char = v.Character, before = lastHit, due = backupAt}
+												pendingHit = {char = v.Character, due = backupAt}
 												store.attackReach = (delta.Magnitude * 100) // 1 / 100
 												store.attackReachUpdate = tick() + 1
 												else
