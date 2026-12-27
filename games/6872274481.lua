@@ -28236,6 +28236,7 @@ run(function()
 	local SilentFace
 	local LagComp
 	local MoveFix
+	local ExactTiming
 	local ResendMiss
 	local oldFpsCap
 	local AngleSlider
@@ -28459,10 +28460,21 @@ run(function()
 				local pingAhead = 0.035
 				local lastPingRead = 0
 
-				-- BedWars stopped sharing when the server counted each hit, so all timing now runs on when we HEAR
-				-- our hit land. tripAhead is the time from sending a hit to hearing it land. Being 15ms off costs
-				-- about 2 hits every 10 seconds, so it keeps a chance for every delay from 0 to 500ms and
-				-- sharpens it with each hit that lands.
+				-- The server writes the exact time it handled our last swing on our own character (LastSwordHitTime),
+				-- so tripAhead is how long a swing takes to get there. If that ever goes away too, it falls back to
+				-- when we HEAR our hit land, and tripAhead is the whole trip there and back.
+				-- Being 15ms off costs about 2 hits every 10 seconds, so it keeps a chance for every delay from
+				-- 0 to 500ms and sharpens it with each swing.
+				local useStamps = false
+				local stamps = {}
+				local lastStamp = 0
+				-- True once we see the server also writes the time of swings that came too early
+				local stampsAll = false
+				-- Last time a swing got refused for being too early or never landed
+				local lastRefused = 0
+				-- Server time of the last swing that really did damage
+				local landedStamp = 0
+				local planGap = 17 / 60
 				local tripAhead = 0.07
 				local delayStep = 0.002
 				local delayCount = 251
@@ -28510,9 +28522,9 @@ run(function()
 
 				local function learnDelay(stamp, gap)
 					-- Under about 45 FPS we hear hits too late to learn anything, so keep the ping guess
-					if frameDt > 0.022 then return end
+					if frameDt > 0.022 and not useStamps then return end
 					-- Low FPS makes what we hear less exact
-					delayNoise = math.max(0.007, frameDt * 0.35)
+					delayNoise = useStamps and 0.005 or math.max(0.007, frameDt * 0.35)
 					local before = learnedStamp
 					learnedStamp = stamp
 					if not delays then return end
@@ -28560,6 +28572,80 @@ run(function()
 					tripSpread = math.sqrt(spread)
 				end
 
+				-- A swing of ours was handled at this exact server time, so learn from the send it most likely was
+				local function learnStamp(stamp)
+					if not delays then return end
+					delayNoise = 0.005
+					local bestIndex, bestFit, bestChances
+					for index, sent in hitSends do
+						if stamp > sent and stamp - sent < 0.6 then
+							local total, chances = 0, table.create(delayCount, 0)
+							for i = 1, delayCount do
+								local delay = (i - 1) * delayStep
+								local chance = math.max(below((stamp - sent - delay) / delayNoise) - below((stamp - 1 / 60 - sent - delay) / delayNoise), 0)
+								chances[i] = chance
+								total += chance * delays[i]
+							end
+							if not bestFit or total > bestFit then
+								bestIndex, bestFit, bestChances = index, total, chances
+							end
+						end
+					end
+					if not bestIndex then return end
+					for _ = 1, bestIndex do
+						table.remove(hitSends, 1)
+					end
+					local new, total, mean, spread = table.create(delayCount, 0), 0, 0, 0
+					for i = 1, delayCount do
+						new[i] = delays[i] * (bestChances[i] + 0.02)
+					end
+					-- Spread it a little each time so it can follow your ping
+					for i = 1, delayCount do
+						delays[i] = new[i] * 0.96 + (new[i - 1] or new[1]) * 0.02 + (new[i + 1] or new[delayCount]) * 0.02
+						total += delays[i]
+					end
+					for i = 1, delayCount do
+						delays[i] /= total
+						mean += (i - 1) * delayStep * delays[i]
+					end
+					for i = 1, delayCount do
+						spread += ((i - 1) * delayStep - mean) ^ 2 * delays[i]
+					end
+					tripAhead = mean
+					tripSpread = math.sqrt(spread)
+				end
+
+				local function watchStamps(char)
+					if not char then return end
+					Killaura:Clean(char:GetAttributeChangedSignal('LastSwordHitTime'):Connect(function()
+						local stamp = tonumber(char:GetAttribute('LastSwordHitTime'))
+						if not ExactTiming.Enabled or not stamp or stamp <= lastStamp or math.abs(stamp - workspace:GetServerTimeNow()) > 1.5 then return end
+						lastStamp = stamp
+						if not useStamps then
+							-- Switch from hearing hits to exact times
+							useStamps = true
+							predLast = 0
+							startDelays(pingAhead)
+							learnPing = pingAhead
+						end
+						table.insert(stamps, stamp)
+						if #stamps > 8 then
+							table.remove(stamps, 1)
+						end
+						if landedStamp > 0 and stamp > landedStamp and stamp < landedStamp + planGap - 1 / 120 then
+							stampsAll = true
+							lastRefused = os.clock()
+						end
+						if stampsAll then
+							learnStamp(stamp)
+						else
+							learnDelay(stamp, planGap)
+						end
+					end))
+				end
+				watchStamps(lplr.Character)
+				Killaura:Clean(lplr.CharacterAdded:Connect(watchStamps))
+
 				-- Chance a hit sent now gets there before this many seconds, so too early to count
 				local function earlyChance(limit)
 					if not delays then return 1 end
@@ -28573,7 +28659,7 @@ run(function()
 				local heardConn = vapeEvents.EntityDamageEvent.Event:Connect(function(event)
 					-- 0 is a sword hit
 					if event.damageType == 0 and event.fromEntity == lplr.Character and typeof(event.entityInstance) == 'Instance' then
-						swordHeard[event.entityInstance] = {Time = workspace:GetServerTimeNow(), New = true}
+						swordHeard[event.entityInstance] = {Time = workspace:GetServerTimeNow(), Clock = os.clock(), New = true}
 					end
 				end)
 				local hbConn = runService.Heartbeat:Connect(function(dt)
@@ -29007,14 +29093,48 @@ run(function()
 										end
 										-- The server stamps hits on its 1/60s frames, so plan in frames.
 										local tickLen = 1 / 60
+										if useStamps and not ExactTiming.Enabled then
+											-- Turned off mid-fight: go back to timing from hearing our hits
+											useStamps, stampsAll = false, false
+											predLast, landedStamp = 0, 0
+											table.clear(stamps)
+											learnPing = pingAhead * 2
+											startDelays(learnPing)
+										end
 										-- Plan from our last hit, corrected each time we hear one land
 										local heard = v.Character and swordHeard[v.Character]
-										local freshHit = heard and heard.New and heard.Time or nil
+										local freshHit
+										if heard and heard.New then
+											if not useStamps then
+												freshHit = heard.Time
+											else
+												-- Which swing did the damage? One at least a full cooldown after the last,
+												-- closest to when we planned it. Swings before that were too early and did nothing
+												for _, stamp in stamps do
+													if stamp > landedStamp + planGap - tickLen * 0.5 and (not freshHit or math.abs(stamp - predLast) < math.abs(freshHit - predLast)) then
+														freshHit = stamp
+													end
+												end
+												if freshHit then
+													landedStamp = freshHit
+													while stamps[1] and stamps[1] <= freshHit do
+														table.remove(stamps, 1)
+													end
+												end
+											end
+											-- The time can show up a moment after the damage does, so give it a little while
+											if freshHit or os.clock() - heard.Clock > 0.1 then
+												heard.New = false
+											end
+										end
 										if freshHit then
-											heard.New = false
 											local off = freshHit - predLast
 											if predLast == 0 then
 												predLast = freshHit
+											elseif useStamps then
+												if math.abs(off) <= tickLen * 3 then
+													predLast = freshHit
+												end
 											elseif math.abs(off) <= tickLen * 3 and frameDt < 0.022 then
 												-- Whole frames off means the server really counted it on another frame.
 												-- What is left over is mostly lag, so only follow a bit of it
@@ -29030,14 +29150,21 @@ run(function()
 										-- Missed hit check: if we should have heard our hit land by now, it got refused,
 										-- so send the next one right away instead of waiting a whole sword cooldown
 										if pendingHit then
+											local newest = stamps[#stamps]
 											if pendingHit.char ~= v.Character then
 												pendingHit = nil
+											elseif useStamps and not secondAt and newest and newest > pendingHit.sent and landedStamp > 0 and newest < landedStamp + planGap - tickLen * 0.5 then
+												-- The server says this swing came too early, so it did nothing. Swing again as soon as we can
+												pendingHit = nil
+												predLast = landedStamp
+												lastRefused = os.clock()
 											elseif heard and heard.Time > pendingHit.due - tickLen * 3 then
 												stampTrust[v.Character] = true
 												pendingHit = nil
-											elseif ResendMiss.Enabled and stampTrust[v.Character] and not secondAt and sentLastMinute() < 285 and serverNow > pendingHit.due + math.max(0.04, frameDt * 4) then
+											elseif ResendMiss.Enabled and stampTrust[v.Character] and not secondAt and sentLastMinute() < 285 and serverNow > pendingHit.due + (useStamps and pingAhead + 0.01 or 0) + math.max(0.04, frameDt * 4) then
 												pendingHit = nil
 												predLast = 0
+												lastRefused = os.clock()
 											end
 										end
 										local base = predLast
@@ -29070,8 +29197,10 @@ run(function()
 										if lowRoom and moving then
 											gapTicks += 1
 										end
+										planGap = gapTicks * tickLen
 										local stampAt = base + gapTicks * tickLen
-										local arriveAt = stampAt - tickLen * 0.5
+										-- Too early wastes a swing and late only costs a frame, so lean a little late
+										local arriveAt = stampAt - tickLen * 0.5 + (useStamps and 0.004 or 0)
 										local canBackup = backupsLastMinute() < 75 and sentLastMinute() < 285
 										if not canBackup then
 											-- Too early wastes the whole swing and nothing is there to save it, so aim a little later
@@ -29085,13 +29214,13 @@ run(function()
 											end)
 											if okPing and type(pingMs) == 'number' and pingMs > 0 then
 												pingAhead = math.clamp(pingMs / 2000, 0, 0.25)
-												checkPing(pingAhead * 2)
+												checkPing(useStamps and pingAhead or pingAhead * 2)
 											end
 										end
-										if freshHit then
+										if freshHit and not useStamps then
 											learnDelay(freshHit, gapTicks * tickLen)
 										end
-										-- Send early by the whole trip plus half a frame, so low FPS does not make hits late.
+										-- Send early by the trip plus half a frame, so low FPS does not make hits late.
 										local ahead = tripAhead + frameDt / 2
 										-- Backup event: arrives one frame after the 1st. If the 1st came in a hair early and
 										-- got rejected, this one lands on the next frame and still counts.
@@ -29118,13 +29247,13 @@ run(function()
 											-- Queue a backup one server frame later, but only when this one could be early. The server throws
 											-- out everything past 300 a minute: about 215 real hits, which leaves 75 for backups
 											local backupAt = math.max(arriveAt, serverNow + ahead) + tickLen
-											secondAt = sent and base > 0 and canBackup and earlyChance(stampAt - tickLen - serverNow) > 0.12 and backupAt or nil
+											secondAt = sent and base > 0 and canBackup and (earlyChance(stampAt - tickLen - serverNow) > 0.12 or useStamps and os.clock() - lastRefused < 4) and backupAt or nil
 											if sent then
 												table.insert(hitSends, serverNow)
 												if #hitSends > 8 then
 													table.remove(hitSends, 1)
 												end
-												pendingHit = {char = v.Character, due = backupAt}
+												pendingHit = {char = v.Character, due = backupAt, sent = serverNow}
 												store.attackReach = (delta.Magnitude * 100) // 1 / 100
 												store.attackReachUpdate = tick() + 1
 												else
@@ -29541,6 +29670,11 @@ run(function()
 		Name = 'Moving hits fix',
 		Default = true,
 		Tooltip = 'Sends where the server sees you and the target, and faces the target\nfor the server only (your screen does not turn).'
+	})
+	ExactTiming = Killaura:CreateToggle({
+		Name = 'Exact timing',
+		Default = true,
+		Tooltip = 'Times swings from the exact time the server handled your last one (like catvape).\nOff times them from when you hear your hits land. Try both and keep the one that hits more.'
 	})
 	ResendMiss = Killaura:CreateToggle({
 		Name = 'Resend misses',
