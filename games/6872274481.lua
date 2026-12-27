@@ -31704,6 +31704,8 @@ run(function()
 	local stopWanted = false
 	local recordUntil = 0
 	local clipEndedAt = 0
+	local lastClip
+	local clipNames = {}
 	local SpyCam
 	local spyTarget
 	local spyUntil = 0
@@ -31919,11 +31921,39 @@ run(function()
 		end)
 	end
 
+	-- Tells Save Clips which videos to keep and what to call them
+	local function writeClipNames()
+		if not writefile then return end
+		local lines = {}
+		for _, clip in clipNames do
+			if clip.File then
+				local label, names = 'SUS', {}
+				for name, level in clip.Names do
+					table.insert(names, name)
+					if level == 2 then
+						label = 'CHEATING'
+					end
+				end
+				table.sort(names)
+				table.insert(lines, clip.File..'|'..clip.Date..'|'..label..' '..table.concat(names, ' ', 1, math.min(#names, 3)))
+			end
+		end
+		pcall(writefile, 'Coo/clipnames.txt', table.concat(lines, '\n')..'\n')
+	end
+
+	local function markClip(clip, plr, level)
+		clip.Flagged = true
+		clip.Names[plr.Name] = level
+		if not table.find(clipNames, clip) then
+			table.insert(clipNames, clip)
+		end
+	end
+
 	local function addClue(plr, kind, points, text)
 		local data = getData(plr)
 		local now = os.clock()
 		if currentClip then
-			currentClip.Flagged = true
+			currentClip.Clues[plr.Name] = true
 		end
 		table.insert(data.Clues, {Time = now, Kind = kind, Points = points})
 		if #report < 3000 then
@@ -31950,6 +31980,14 @@ run(function()
 		local level = score >= 6 and 2 or score >= 3 and 1 or 0
 		if level <= data.Level then return end
 		data.Level = level
+		-- Keep the video this happened in, and the one before it if they already did something there
+		if currentClip then
+			markClip(currentClip, plr, level)
+		end
+		if lastClip and (lastClip.Clues[plr.Name] or not currentClip) then
+			markClip(lastClip, plr, level)
+		end
+		writeClipNames()
 		-- Film what they do next, and look at them if the spy camera is on
 		recordUntil = now + 20
 		if spyTarget ~= plr then
@@ -31988,7 +32026,11 @@ run(function()
 		if setthreadidentity and old then
 			pcall(setthreadidentity, old)
 		end
+		clip.File = ok and tostring(path):match('[^/\\]+$') or nil
 		logClip('video '..clip.Number..' file: '..(ok and tostring(path) or 'unknown'))
+		if clip.Flagged then
+			writeClipNames()
+		end
 	end
 
 	-- 'Save Clips.command' writes the time here every 2 seconds while it is open
@@ -31999,14 +32041,20 @@ run(function()
 		return ok and time ~= nil and math.abs(os.time() - time) < 20
 	end
 
-	-- With Save Clips open every video is already in your Movies folder, so there is nothing to ask.
+	-- With Save Clips open every sus video is already in your Movies folder, so there is nothing to ask.
 	-- Without it, ask one time if Roblox should keep them in Captures
 	local function offerClips()
 		if #clips == 0 then return end
 		local list = clips
 		clips = {}
 		if isSaverOpen() then
-			notif('CheatDetector', #list..' clips are in Movies, CooClips', 8)
+			local kept = 0
+			for _, clip in list do
+				kept += clip.Flagged and 1 or 0
+			end
+			if kept > 0 then
+				notif('CheatDetector', kept..' sus clips are in Movies, CooClips', 8)
+			end
 			return
 		end
 		local videos = {}
@@ -32047,7 +32095,7 @@ run(function()
 	-- One Roblox video stops by itself at 30 seconds, so the next one starts right after it
 	local function startClip()
 		clipNumber += 1
-		local clip = {Number = clipNumber, Started = os.clock(), Flagged = false}
+		local clip = {Number = clipNumber, Started = os.clock(), Date = os.date('%Y-%m-%d %H-%M-%S'), Flagged = false, Clues = {}, Names = {}}
 		currentClip = clip
 		stopWanted = false
 		local ok, started = pcall(function()
@@ -32070,6 +32118,7 @@ run(function()
 					end
 				end
 				save()
+				lastClip = clip
 				if currentClip == clip then
 					currentClip = nil
 				end
@@ -32667,6 +32716,8 @@ run(function()
 					statsFrame = nil
 					table.clear(statsColumns)
 				end
+				lastClip = nil
+				table.clear(clipNames)
 				table.clear(watched)
 				table.clear(beds)
 				table.clear(blockChanges)
@@ -32703,7 +32754,7 @@ run(function()
 	WholeMatch = CheatDetector:CreateToggle({
 		Name = 'Record entire match',
 		Default = true,
-		Tooltip = 'Records everything from start to end by itself. Never moves your camera.\nTurn it off if it lags, then it only records after someone gets flagged.'
+		Tooltip = 'Records everything from start to end by itself. Never moves your camera.\nSave Clips keeps the parts where someone gets flagged. Turn it off if it lags, then it only records after someone gets flagged.'
 	})
 	SaveProof = CheatDetector:CreateToggle({
 		Name = 'Save proof',
