@@ -28490,6 +28490,10 @@ run(function()
 				-- Shortest time between two hits the server takes with the sword in hand
 				local minGap = 0.28
 				local tripAhead = 0.07
+				-- The quickest a swing usually gets there. Lag jumps only ever make one later, so aiming with this
+				-- leaves almost a whole server frame of room for them
+				local tripFloor = 0.02
+				local floorCount = 0
 				local delayStep = 0.002
 				local delayCount = 251
 				local delayNoise = 0.007
@@ -28530,6 +28534,8 @@ run(function()
 					elseif math.abs(ping - learnPing) > 0.02 then
 						-- Your ping really changed, so move with it and learn again from there
 						startDelays(math.clamp(tripAhead + ping - learnPing, 0, 0.5))
+						tripFloor = math.clamp(tripFloor + ping - learnPing, 0, 0.5)
+						floorCount = 10
 						learnPing = ping
 					end
 				end
@@ -28607,6 +28613,14 @@ run(function()
 						end
 					end
 					if not bestIndex then return end
+					local took = stamp - hitSends[bestIndex]
+					floorCount += 1
+					if took < tripFloor then
+						-- It made an earlier frame than planned, so it was quicker than we thought
+						tripFloor = math.max(tripFloor - math.max(0.0015, tripFloor - took), 0)
+					elseif took < tripFloor + 0.06 then
+						tripFloor += 0.00003 * math.max(1, 5 - floorCount * 0.15)
+					end
 					for _ = 1, bestIndex do
 						table.remove(hitSends, 1)
 					end
@@ -28645,6 +28659,8 @@ run(function()
 							predLast = 0
 							startDelays(pingAhead)
 							learnPing = pingAhead
+							tripFloor = math.max(pingAhead - 0.012, 0.004)
+							floorCount = 0
 						end
 						table.insert(stamps, stamp)
 						if #stamps > 8 then
@@ -29131,10 +29147,11 @@ run(function()
 											else
 												-- The time of a swing always gets here just before its damage does
 												-- The first swing that came late enough is the one that did damage. The ones after it get
-												-- refused, but their times can get here before we hear the hit
+												-- refused, but their times can get here before we hear the hit. Hearing it can take 0.13s, so
+												-- look back almost a whole swing: picking a refused one made every hit after it a frame late too
 												local landed = heard.Stamp
 												for _, stamp in stamps do
-													if stamp < landed and stamp >= landedStamp + minGap - 0.002 and heard.Time - stamp < hearLag + 0.02 then
+													if stamp < landed and stamp >= landedStamp + minGap - 0.002 and heard.Time - stamp < minGap then
 														landed = stamp
 														break
 													end
@@ -29228,10 +29245,17 @@ run(function()
 										local stampAt = base + gapTicks * tickLen
 										local arriveAt = stampAt - tickLen * 0.5 
 										local canBackup = backupsLastMinute() < 75 and sentLastMinute() < 285
-										-- With room for 3 swings the first goes a frame early, so one is on time even if your lag jumps
+										-- About 1 swing in 5 gets held up on the way for a whole server frame. So send 3 close together
+										-- that all aim for the same frame, and one of them makes it
 										local canTriple = canBackup and useStamps and base > 0
-										if canTriple then
-											arriveAt -= tickLen
+										if useStamps then
+											-- Aim for the very start of the server frame we want
+											arriveAt = stampAt - tickLen + 0.002
+											if canTriple then
+												arriveAt -= 0.004
+											elseif not canBackup then
+												arriveAt = stampAt - tickLen + 0.004
+											end
 										elseif canBackup then
 											-- The backup saves it if this one is too early, so lean a little early
 											arriveAt += useStamps and -0.003 or 0
@@ -29253,7 +29277,7 @@ run(function()
 										if freshHit and not useStamps then
 											learnDelay(freshHit, gapTicks * tickLen)
 										end
-										local ahead = tripAhead
+										local ahead = useStamps and tripFloor or tripAhead
 										-- Swings can only go out once a frame, so they used to be up to a frame early or late.
 										-- When the right moment is inside this frame, hold on until exactly then (like catvape)
 										local function waitUntil(moment)
@@ -29264,22 +29288,25 @@ run(function()
 												serverNow = workspace:GetServerTimeNow()
 											end
 										end
-										if secondAt then
-											waitUntil(secondAt - ahead)
-										end
 										-- Backup event: arrives one frame after the 1st. If the 1st came in a hair early and
 										-- got rejected, this one lands on the next frame and still counts.
-										if secondAt and serverNow >= secondAt - ahead then
-											secondAt, thirdAt = thirdAt, nil
-											if sendHit() then
-												table.insert(hitSends, serverNow)
-												table.insert(backupTimes, os.clock())
-												logHit('B', serverNow)
+										local function sendBackups()
+											for _ = 1, 2 do
+												if not secondAt then break end
+												waitUntil(secondAt - ahead)
+												if serverNow < secondAt - ahead then break end
+												secondAt, thirdAt = thirdAt, nil
+												if sendHit() then
+													table.insert(hitSends, serverNow)
+													table.insert(backupTimes, os.clock())
+													logHit('B', serverNow)
+												end
 											end
 										end
+										sendBackups()
 										waitUntil(arriveAt - ahead)
 										if serverNow >= arriveAt - ahead then
-											predLast = math.max(stampAt, serverNow + tripAhead)
+											predLast = math.max(stampAt, serverNow + ahead)
 											if not Swing.Enabled and not LegitAura.Enabled then
 												bedwars.SwordController:playSwordEffect(meta, false)
 												if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
@@ -29293,9 +29320,9 @@ run(function()
 											local sent = sendHit()
 											-- Queue a backup one server frame later, but only when this one could be early. The server throws
 											-- out everything past 300 a minute: about 215 real hits, which leaves 75 for backups
-											local backupAt = math.max(arriveAt, serverNow + ahead) + tickLen
+											local backupAt = math.max(arriveAt, serverNow + ahead) + (canTriple and 0.004 or tickLen)
 											secondAt = sent and base > 0 and canBackup and (earlyChance(stampAt - tickLen - serverNow) > 0.12 or useStamps) and backupAt or nil
-											thirdAt = secondAt and canTriple and backupAt + tickLen or nil
+											thirdAt = secondAt and canTriple and backupAt + 0.008 or nil
 											if sent then
 												table.insert(hitSends, serverNow)
 												if #hitSends > 8 then
@@ -29311,6 +29338,8 @@ run(function()
 													secondAt, thirdAt = nil, nil
 												end
 											end
+											-- At low FPS the backups are due before the next frame comes around
+											sendBackups()
 											-- Fast hits: once both sword events for this hit are out, swap to a projectile, fire, swap back
 											if FastHits.Enabled and not secondAt and not swapping and delta.Magnitude <= FastRange.Value and swapsLastMinute() <= 270 then
 												local nextSend = arriveAt - ahead
