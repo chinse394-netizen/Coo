@@ -2304,7 +2304,7 @@ run(function()
 		purchaseStartedAt = tick()
 		local callSucceeded, purchasePromise = pcall(function()
 			return bedwars.Client:Get('BedwarsPurchaseItem'):CallServerAsync({
-				shopItem = item,
+				itemType = item.itemType,
 				shopId = shopId
 			})
 		end)
@@ -12448,7 +12448,7 @@ run(function()
 		if not id then return end
 		notif('AutoBuy', 'Bought '..bedwars.ItemMeta[item.itemType].displayName, 3)
 		bedwars.Client:Get('BedwarsPurchaseItem'):CallServerAsync({
-			shopItem = item,
+			itemType = item.itemType,
 			shopId = id
 		}):andThen(function(suc)
 			if suc then
@@ -33391,6 +33391,7 @@ run(function()
 
 	-- Grid: one block is 3 studs. A spot is the block you stand ON, so the two above it must be empty
 	local solidCache = {}
+	local partCache = {}
 
 	local function keyOf(cell)
 		return (cell.X + 2048) * 16777216 + (cell.Y + 2048) * 4096 + cell.Z + 2048
@@ -33412,11 +33413,17 @@ run(function()
 		if block then
 			result = (block:GetAttribute('NoBreak') or block.Name == 'bed') and 2 or 1
 		else
-			for _, part in workspace:GetPartBoundsInBox(CFrame.new(cell * 3), Vector3.new(2.4, 2.4, 2.4), overlapParams) do
-				if part.CanCollide and part.Transparency < 1 then
-					result = 2
-					break
+			-- Map decoration never moves, so each spot only needs looking at once
+			result = partCache[key]
+			if not result then
+				result = 0
+				for _, part in workspace:GetPartBoundsInBox(CFrame.new(cell * 3), Vector3.new(2.4, 2.4, 2.4), overlapParams) do
+					if part.CanCollide and part.Transparency < 1 and not part:GetAttribute('Block') then
+						result = 2
+						break
+					end
 				end
+				partCache[key] = result
 			end
 		end
 		solidCache[key] = result
@@ -33522,6 +33529,9 @@ run(function()
 			return math.max(dx, dz) + math.min(dx, dz) * 0.41 + dy * 0.6
 		end
 
+		-- Bases can be 150 blocks apart. Far away it heads straight over instead of looking at every bit of void
+		local far = (start - goal).Magnitude
+		local pull = math.clamp(1.2 + (far - 25) / 40, 1.2, 2.3)
 		local startKey = keyOf(start)
 		cost[startKey], used[startKey], cells[startKey] = 0, 0, start
 		push(guess(start), startKey)
@@ -33529,7 +33539,7 @@ run(function()
 		local found
 		local looked = 0
 
-		while heapSize > 0 and looked < 9000 do
+		while heapSize > 0 and looked < 15000 do
 			local key = pop()
 			if closed[key] then continue end
 			closed[key] = true
@@ -33555,7 +33565,7 @@ run(function()
 				if total < (cost[toKey] or math.huge) then
 					cost[toKey], parent[toKey], how[toKey], cells[toKey] = total, key, kind, to
 					used[toKey] = used[key] + (blocksUsed or 0)
-					push(total + guess(to) * 1.2, toKey)
+					push(total + guess(to) * pull, toKey)
 				end
 			end
 
@@ -33987,7 +33997,7 @@ run(function()
 	local function shoppingList()
 		local list = {}
 		local items = store.inventory.inventory.items
-		local want = math.clamp(bridgeNeed + 10, 16, 64)
+		local want = math.clamp(math.ceil(bridgeNeed * 1.1) + 12, 16, 144)
 		if countBlocks() < want then
 			table.insert(list, {item = 'wool_white', need = true})
 		end
@@ -33996,20 +34006,20 @@ run(function()
 		local ladder = table.find(DAOS, held) and DAOS or SWORDS
 		local tier = table.find(ladder, held)
 		if tier and ladder[tier + 1] then
-			table.insert(list, {item = ladder[tier + 1], need = tier < 2})
+			table.insert(list, {item = ladder[tier + 1], need = false})
 		end
 
 		local chest = store.inventory.inventory.armor[2]
 		local armor = type(chest) == 'table' and table.find(ARMORS, chest.itemType) or 0
 		if ARMORS[armor + 1] then
-			table.insert(list, {item = ARMORS[armor + 1], need = armor < 1})
+			table.insert(list, {item = ARMORS[armor + 1], need = false})
 		end
 
 		local _, bed = getBeds()
 		local kind = bed and studyBed(bed)
 		local tool = kind and BREAK_TOOLS[kind]
 		if tool and not store.tools[kind] and not getItem(tool, items) then
-			table.insert(list, {item = tool, need = true})
+			table.insert(list, {item = tool, need = false})
 		end
 		return list
 	end
@@ -34039,7 +34049,7 @@ run(function()
 		task.spawn(function()
 			pcall(function()
 				bedwars.Client:Get('BedwarsPurchaseItem'):CallServerAsync({
-					shopItem = item,
+					itemType = item.itemType,
 					shopId = shop.Id
 				}):andThen(function(bought)
 					if bought then
@@ -34398,8 +34408,8 @@ run(function()
 			local blocks = countBlocks()
 			-- Their base being empty is worth going early for
 			local empty = theirBed and #enemies > 0 and countNear(bedPos, 40) == 0
-			if not ready and not (waited > MaxPrep.Value and blocks >= 12) and not (empty and blocks >= bridgeNeed + 4 and waited > 10) then return end
-			if ownBed and CoverBed.Enabled and waited < MaxPrep.Value + 15 and blocks > bridgeNeed + 4 and not coverBed(humanoid, root, ownBed) then return end
+			if not ready and not (waited > MaxPrep.Value and blocks >= bridgeNeed + 6) and not (waited > MaxPrep.Value * 2 and blocks >= 12) and not (empty and blocks >= bridgeNeed + 4 and waited > 10) then return end
+			if ownBed and CoverBed.Enabled and waited < MaxPrep.Value + 15 and blocks > bridgeNeed * 1.1 + 6 and not coverBed(humanoid, root, ownBed) then return end
 			if theirBed and shieldLeft(theirBed) > 6 then
 				state = 'Waiting for their bed shield'
 				local generator = mapSpot(mine..'_generator')
@@ -34447,7 +34457,7 @@ run(function()
 					break
 				end
 			end
-			local ok, _, full, need = pcall(findPath, start, toCell(to) - UP, 3.5, 200)
+			local ok, _, full, need = pcall(findPath, start, toCell(to) - UP, 3.5, 400)
 			if ok and full then
 				bridgeNeed = need
 			end
@@ -34504,6 +34514,7 @@ run(function()
 							prepStart = os.clock()
 							refreshFilter()
 							table.clear(solidCache)
+							table.clear(partCache)
 							measureRoute()
 						end
 						local ok, err = pcall(think)
