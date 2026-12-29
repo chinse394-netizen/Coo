@@ -33365,6 +33365,7 @@ run(function()
 	local nextScan = 0
 	local prepStart = 0
 	local coverStart
+	local healStart
 	local rushing = false
 	local lastSafe
 	local lastHealth = 100
@@ -34002,17 +34003,18 @@ run(function()
 			table.insert(list, {item = 'wool_white', need = true})
 		end
 
+		-- Armor first: without any, two people kill us before the bed breaks
+		local chest = store.inventory.inventory.armor[2]
+		local armor = type(chest) == 'table' and table.find(ARMORS, chest.itemType) or 0
+		if ARMORS[armor + 1] then
+			table.insert(list, {item = ARMORS[armor + 1], need = false})
+		end
+
 		local held = store.tools.sword and store.tools.sword.itemType or 'wood_sword'
 		local ladder = table.find(DAOS, held) and DAOS or SWORDS
 		local tier = table.find(ladder, held)
 		if tier and ladder[tier + 1] then
 			table.insert(list, {item = ladder[tier + 1], need = false})
-		end
-
-		local chest = store.inventory.inventory.armor[2]
-		local armor = type(chest) == 'table' and table.find(ARMORS, chest.itemType) or 0
-		if ARMORS[armor + 1] then
-			table.insert(list, {item = ARMORS[armor + 1], need = false})
 		end
 
 		local _, bed = getBeds()
@@ -34109,7 +34111,7 @@ run(function()
 	local function coverBed(humanoid, root, bed)
 		-- Don't stand there forever over one spot it can't reach
 		coverStart = coverStart or os.clock()
-		if countBlocks() < 4 or os.clock() - coverStart > 8 then return true end
+		if countBlocks() < 4 or os.clock() - coverStart > 20 then return true end
 		local center = toCell(posOf(bed))
 		local handler = bedwars.BlockController:getHandlerRegistry():getHandler(bed.Name)
 		local parts = handler and handler:getContainedPositions(bed) or {center}
@@ -34427,6 +34429,17 @@ run(function()
 			state = 'Waiting'
 			stopMoving()
 			return
+		end
+		-- Health comes back a few seconds after the last hit, so wait for it before walking into them
+		if healthPart < 0.55 and grounded and (not enemy or enemy.dist > 32) then
+			healStart = healStart or now
+			if now - healStart < 9 then
+				state = 'Healing up'
+				stopMoving()
+				return
+			end
+		else
+			healStart = nil
 		end
 		state = theirBed and 'Rushing bed' or 'Finishing them'
 		-- Ran out of blocks on the way with a gap left: go back for more
