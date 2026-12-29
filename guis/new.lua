@@ -5490,6 +5490,25 @@ function mainapi:Load(skipgui, profile)
 	self.Profiles = guidata.Profiles or {{
 		Name = 'default', Bind = {}
 	}}
+	-- Profile files dropped into the folder show up in the list too
+	-- Executor API: listfiles. Skipped if your executor doesn't have it
+	if listfiles then
+		pcall(function()
+			for _, path in listfiles('Coo/profiles') do
+				local name = path:match('([^/\\]+)'..self.Place..'%.txt$')
+				local listed = not name
+				for _, v in self.Profiles do
+					if v.Name == name then
+						listed = true
+						break
+					end
+				end
+				if not listed then
+					table.insert(self.Profiles, {Name = name, Bind = {}})
+				end
+			end
+		end)
+	end
 	self.Categories.Profiles:ChangeValue()
 	if self.ProfileLabel then
 		self.ProfileLabel.Text = #self.Profile > 10 and self.Profile:sub(1, 10)..'...' or self.Profile
