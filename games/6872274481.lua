@@ -28469,6 +28469,7 @@ run(function()
 				local frameDt = 1 / 60
 				local pingAhead = 0.035
 				local lastPingRead = 0
+				local pingReads = {}
 
 				-- The server writes the exact time it handled our last swing on our own character (LastSwordHitTime),
 				-- so tripAhead is how long a swing takes to get there. If that ever goes away too, it falls back to
@@ -28490,10 +28491,13 @@ run(function()
 				-- Shortest time between two hits the server takes with the sword in hand
 				local minGap = 0.28
 				local tripAhead = 0.07
-				-- The quickest a swing usually gets there. Lag jumps only ever make one later, so aiming with this
-				-- leaves almost a whole server frame of room for them
-				local tripFloor = 0.02
-				local floorCount = 0
+				-- How long before the end of the server frame we want the first swing goes out. Every swing that
+				-- lands a frame early makes it shorter and every late one longer, so it follows your real lag
+				local lead = 0.034
+				local leadCount = 0
+				local leadRun = 0
+				-- Our last swing, until the server tells us when it came in
+				local leadSwing
 				local delayStep = 0.002
 				local delayCount = 251
 				local delayNoise = 0.007
@@ -28534,8 +28538,6 @@ run(function()
 					elseif math.abs(ping - learnPing) > 0.02 then
 						-- Your ping really changed, so move with it and learn again from there
 						startDelays(math.clamp(tripAhead + ping - learnPing, 0, 0.5))
-						tripFloor = math.clamp(tripFloor + ping - learnPing, 0, 0.5)
-						floorCount = 10
 						learnPing = ping
 					end
 				end
@@ -28613,14 +28615,6 @@ run(function()
 						end
 					end
 					if not bestIndex then return end
-					local took = stamp - hitSends[bestIndex]
-					floorCount += 1
-					if took < tripFloor then
-						-- It made an earlier frame than planned, so it was quicker than we thought
-						tripFloor = math.max(tripFloor - math.max(0.0015, tripFloor - took), 0)
-					elseif took < tripFloor + 0.06 then
-						tripFloor += 0.00003 * math.max(1, 5 - floorCount * 0.15)
-					end
 					for _ = 1, bestIndex do
 						table.remove(hitSends, 1)
 					end
@@ -28659,8 +28653,29 @@ run(function()
 							predLast = 0
 							startDelays(pingAhead)
 							learnPing = pingAhead
-							tripFloor = math.max(pingAhead - 0.012, 0.004)
-							floorCount = 0
+							lead = pingAhead + 0.008
+							-- The ping number jumps around a lot, so check it against how long our first swing really took
+							local firstSent = hitSends[#hitSends]
+							if firstSent and stamp > firstSent and stamp - firstSent < 0.5 then
+								lead = math.clamp(lead, stamp - firstSent - 0.02, stamp - firstSent + 0.013)
+							end
+							leadCount = 0
+						end
+						if leadSwing and stamp > leadSwing.sent + 0.004 then
+							local off = stamp - leadSwing.aim
+							-- Several in a row the same way means your lag really changed, so catch up quicker
+							leadRun = off < -1 / 120 and math.min(leadRun - 1, -1) or off > 1 / 120 and math.max(leadRun + 1, 1) or 0
+							leadCount += 1
+							local step = math.abs(leadRun) >= 3 and 4 or leadCount < 10 and 2 or 1
+							if off < -1 / 120 then
+								lead -= (leadSwing.single and 0.00015 or 0.0004) * step
+							elseif off > 1 / 120 then
+								lead += (leadSwing.single and 0.00035 or 0.0012) * step
+							elseif leadSwing.single then
+								lead -= 0.00015 * step
+							end
+							lead = math.clamp(lead, 0.014, 0.3)
+							leadSwing = nil
 						end
 						table.insert(stamps, stamp)
 						if #stamps > 8 then
@@ -29193,6 +29208,9 @@ run(function()
 												pendingHit = nil
 											elseif useStamps and not secondAt and newest and landedStamp > 0 and newest < landedStamp + minGap - 0.002 and (newest > pendingHit.due - tickLen * 0.5 or (newest > pendingHit.sent and serverNow > pendingHit.due + pingAhead + 0.03)) then
 												-- The server says even the last one of this swing came too early, so it did nothing. Swing again as soon as we can
+												if landedStamp < pendingHit.sent then
+													lead = math.max(lead - 0.003, 0.014)
+												end
 												pendingHit = nil
 												predLast = landedStamp
 												lastRefused = os.clock()
@@ -29249,17 +29267,9 @@ run(function()
 										-- that all aim for the same frame, and one of them makes it
 										local canTriple = canBackup and useStamps and base > 0
 										if useStamps then
-											-- Aim for the very start of the server frame we want
-											arriveAt = stampAt - tickLen + 0.002
-											if canTriple then
-												arriveAt -= 0.004
-											elseif not canBackup then
-												arriveAt = stampAt - tickLen + 0.004
-											end
-										elseif canBackup then
-											-- The backup saves it if this one is too early, so lean a little early
-											arriveAt += useStamps and -0.003 or 0
-										else
+											-- One swing alone goes a bit later: if it comes in too early there is nothing to save it
+											arriveAt = stampAt + (canTriple and 0 or 0.010)
+										elseif not canBackup then
 											-- Too early wastes the whole swing and nothing is there to save it, so aim a little later
 											arriveAt += math.clamp(2.2 * math.sqrt(tripSpread ^ 2 + delayNoise ^ 2) - tickLen * 0.5, 0, tickLen)
 										end
@@ -29270,14 +29280,21 @@ run(function()
 												return game:GetService('Stats').Network.ServerStatsItem['Data Ping']:GetValue()
 											end)
 											if okPing and type(pingMs) == 'number' and pingMs > 0 then
-												pingAhead = math.clamp(pingMs / 2000, 0, 0.25)
+												-- One odd reading used to throw off every swing, so use the middle one of the last few
+												table.insert(pingReads, math.clamp(pingMs / 2000, 0, 0.25))
+												if #pingReads > 9 then
+													table.remove(pingReads, 1)
+												end
+												local sorted = table.clone(pingReads)
+												table.sort(sorted)
+												pingAhead = sorted[math.ceil(#sorted / 2)]
 												checkPing(useStamps and pingAhead or pingAhead * 2)
 											end
 										end
 										if freshHit and not useStamps then
 											learnDelay(freshHit, gapTicks * tickLen)
 										end
-										local ahead = useStamps and tripFloor or tripAhead
+										local ahead = useStamps and lead or tripAhead
 										-- Swings can only go out once a frame, so they used to be up to a frame early or late.
 										-- When the right moment is inside this frame, hold on until exactly then (like catvape)
 										local function waitUntil(moment)
@@ -29307,6 +29324,11 @@ run(function()
 										waitUntil(arriveAt - ahead)
 										if serverNow >= arriveAt - ahead then
 											predLast = math.max(stampAt, serverNow + ahead)
+											leadSwing = nil
+											-- A retry goes out as soon as it can, so it says nothing about the aim
+											if useStamps and base > 0 and serverNow - (arriveAt - ahead) < 0.005 then
+												leadSwing = {sent = serverNow, aim = stampAt, single = not canTriple}
+											end
 											if not Swing.Enabled and not LegitAura.Enabled then
 												bedwars.SwordController:playSwordEffect(meta, false)
 												if type(meta.displayName) == 'string' and meta.displayName:find(' Scythe', 1, true) then
@@ -29320,7 +29342,7 @@ run(function()
 											local sent = sendHit()
 											-- Queue a backup one server frame later, but only when this one could be early. The server throws
 											-- out everything past 300 a minute: about 215 real hits, which leaves 75 for backups
-											local backupAt = math.max(arriveAt, serverNow + ahead) + (canTriple and 0.004 or tickLen)
+											local backupAt = math.max(arriveAt, serverNow + ahead) + (canTriple and 0.007 or tickLen)
 											secondAt = sent and base > 0 and canBackup and (earlyChance(stampAt - tickLen - serverNow) > 0.12 or useStamps) and backupAt or nil
 											thirdAt = secondAt and canTriple and backupAt + 0.008 or nil
 											if sent then
@@ -29453,7 +29475,7 @@ run(function()
 
 					if #logLines > 0 and os.clock() - logAt > 2 then
 						if #logLines > 20 and writefile then
-							table.insert(logFights, string.format('%s fps %.0f ping %.0f trip %.4f spread %.4f exact %s used %s all %s fast %s range %.1f sword %s gap %.4f\n%s', os.date('%H:%M:%S'), 1 / frameDt, pingAhead * 2000, tripAhead, tripSpread, tostring(ExactTiming.Enabled), tostring(useStamps), tostring(stampsAll), tostring(FastHits.Enabled), AttackRange.Value, lastTool and lastTool.Name or '?', planGap, table.concat(logLines, ' ')))
+							table.insert(logFights, string.format('%s fps %.0f ping %.0f trip %.4f spread %.4f exact %s used %s all %s fast %s range %.1f sword %s gap %.4f lead %.4f\n%s', os.date('%H:%M:%S'), 1 / frameDt, pingAhead * 2000, tripAhead, tripSpread, tostring(ExactTiming.Enabled), tostring(useStamps), tostring(stampsAll), tostring(FastHits.Enabled), AttackRange.Value, lastTool and lastTool.Name or '?', planGap, lead, table.concat(logLines, ' ')))
 							if #logFights > 8 then
 								table.remove(logFights, 1)
 							end
