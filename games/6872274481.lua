@@ -34361,6 +34361,7 @@ run(function()
 	end
 
 	local holdStart
+	local nextUpgrade = 0
 
 	local function think()
 		local humanoid = entitylib.character.Humanoid
@@ -34484,6 +34485,21 @@ run(function()
 			end
 			rushing = true
 			path = nil
+		end
+
+		-- Kills give a lot of iron. Turn it into armor or a sword before going on, if a shop is close
+		if now >= nextUpgrade then
+			nextUpgrade = now + 1
+			local _, shopDist = nearShop(root)
+			if shopDist and shopDist < 110 and shopDist < bedDist and (not enemy or enemy.dist > 30) then
+				for _, entry in shoppingList() do
+					if entry.item ~= 'wool_white' and canPay(entry.item) then
+						rushing = false
+						path = nil
+						return
+					end
+				end
+			end
 		end
 
 		local goal = bedPos or (enemy and enemy.pos) or mapSpot(other..'_spawn')
