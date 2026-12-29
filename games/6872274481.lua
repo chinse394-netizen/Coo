@@ -34103,6 +34103,8 @@ run(function()
 		end)
 	end
 
+	local lastIron, ironAt = -1, 0
+
 	-- Get resources and shop. Returns true when we have what we need
 	local function prepare(humanoid, root)
 		local mine = getTeams()
@@ -34138,8 +34140,16 @@ run(function()
 
 		state = 'Getting resources'
 		local generator = mapSpot(mine..'_generator') or mapSpot(mine..'_spawn')
-		if generator then
-			goTo(humanoid, root, generator - Vector3.new(0, 1.5, 0), 1.8)
+		-- Remember when we last got iron, so we notice when a teammate takes it all
+		local iron = currency('iron')
+		if iron ~= lastIron then
+			lastIron, ironAt = iron, os.clock()
+		end
+		if generator and goTo(humanoid, root, generator - Vector3.new(0, 1.5, 0), 1.8) then
+			-- The closest player gets the drops, so stand right on it
+			if lineSafe(root.Position, generator) and lineClear(root.Position, Vector3.new(generator.X, root.Position.Y, generator.Z)) then
+				walkTo(humanoid, generator)
+			end
 		end
 		return false
 	end
@@ -34358,6 +34368,7 @@ run(function()
 		movedAt = os.clock()
 		lastHealth = 100
 		prepStart, coverStart = os.clock(), nil
+		ironAt = os.clock()
 	end
 
 	local holdStart
@@ -34473,7 +34484,9 @@ run(function()
 			local blocks = countBlocks()
 			-- Their base being empty is worth going early for
 			local empty = theirBed and #enemies > 0 and countNear(bedPos, 40) == 0
-			if not ready and not (waited > MaxPrep.Value and blocks >= bridgeNeed + 6) and not (waited > MaxPrep.Value * 2 and blocks >= 12) and not (empty and blocks >= bridgeNeed + 4 and waited > 10) then return end
+			-- No iron coming in: go with what we have
+			local dry = waited > 15 and now - ironAt > 9 and blocks >= math.max(bridgeNeed * 0.7, 16)
+			if not ready and not dry and not (waited > MaxPrep.Value and blocks >= bridgeNeed + 6) and not (waited > MaxPrep.Value * 2 and blocks >= 12) and not (empty and blocks >= bridgeNeed + 4 and waited > 10) then return end
 			if ownBed and CoverBed.Enabled and waited < MaxPrep.Value + 15 and blocks > bridgeNeed * 1.1 + 6 and not coverBed(humanoid, root, ownBed) then return end
 			if theirBed and shieldLeft(theirBed) > 6 then
 				state = 'Waiting for their bed shield'
