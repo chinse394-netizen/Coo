@@ -33707,6 +33707,17 @@ run(function()
 		return solid(cell) > 0
 	end
 
+	-- MoveTo gives up about 1 stud short of the spot, so aim past it and stop ourselves
+	local function walkTo(humanoid, pos)
+		local from = entitylib.character.RootPart.Position
+		local flat = Vector3.new(pos.X - from.X, 0, pos.Z - from.Z)
+		if flat.Magnitude < 0.45 then
+			humanoid:MoveTo(from)
+		else
+			humanoid:MoveTo(from + flat.Unit * math.max(flat.Magnitude, 4))
+		end
+	end
+
 	local function stopMoving()
 		if entitylib.isAlive then
 			entitylib.character.Humanoid:MoveTo(entitylib.character.RootPart.Position)
@@ -33778,7 +33789,7 @@ run(function()
 			for _, side in SIDES do
 				local spot = root.Position + side * 3
 				if lineSafe(root.Position, spot) and lineClear(root.Position, spot) then
-					humanoid:MoveTo(spot)
+					walkTo(humanoid, spot)
 					break
 				end
 			end
@@ -33793,8 +33804,8 @@ run(function()
 		local offset = Vector3.new(middle.X - root.Position.X, 0, middle.Z - root.Position.Z)
 		if humanoid.FloorMaterial ~= Enum.Material.Air and solid(here) > 0 then
 			local sideways = math.abs(flat.X) > math.abs(flat.Z) and math.abs(offset.Z) or math.abs(offset.X)
-			if (step.kind == 'leap' and sideways > 0.6) or (step.kind == 'walk' and offset.Magnitude > 0.5 and not lineClear(root.Position, target)) or (step.kind == 'jump' and sideways > 0.5) then
-				humanoid:MoveTo(middle)
+			if (step.kind == 'leap' and sideways > 0.8) or (step.kind == 'walk' and offset.Magnitude > 0.8 and not lineClear(root.Position, target)) or (step.kind == 'jump' and sideways > 0.8) then
+				walkTo(humanoid, middle)
 				return false
 			end
 		end
@@ -33810,13 +33821,13 @@ run(function()
 				place(after.cell)
 			end
 			if ready then
-				humanoid:MoveTo(target)
+				walkTo(humanoid, target)
 				if step.kind == 'stair' and flat.Magnitude < 4 then
 					jump(humanoid)
 				end
 			elseif flat.Magnitude > 2.4 then
 				-- Come up to the edge of the block we're on, never past it
-				humanoid:MoveTo(root.Position + flat.Unit * math.min(flat.Magnitude - 2.4, 1))
+				walkTo(humanoid, root.Position + flat.Unit * (flat.Magnitude - 2.4))
 			else
 				stopMoving()
 			end
@@ -33862,7 +33873,7 @@ run(function()
 				end
 			end
 		end
-		humanoid:MoveTo(target)
+		walkTo(humanoid, target)
 		return false
 	end
 
@@ -33933,7 +33944,8 @@ run(function()
 			if ent.Player and ent.Targetable and ent.RootPart and (ent.Health or 0) > 0 then
 				local inv = store.inventories[ent.Player] or {items = {}, armor = {}}
 				local health = ent.Health / (1 - armorOf(inv.armor))
-				local damage = damageOf(inv.items)
+				-- We often can't see what they carry, so expect a stone sword
+				local damage = math.max(damageOf(inv.items), 25)
 				table.insert(enemies, {
 					ent = ent,
 					pos = ent.RootPart.Position,
@@ -34005,24 +34017,27 @@ run(function()
 		-- Enough to get started, then gear, then the rest. All wool first left us fighting with a wood sword
 		local blocks = countBlocks()
 		local early = os.clock() - prepStart < MaxPrep.Value
-		if blocks < math.min(want, early and 40 or want) then
+		if blocks < math.min(want, early and 32 or want) then
 			table.insert(list, {item = 'wool_white', need = true})
-		end
-
-		-- Armor first: without any, two people kill us before the bed breaks
-		local chest = store.inventory.inventory.armor[2]
-		local armor = type(chest) == 'table' and table.find(ARMORS, chest.itemType) or 0
-		if ARMORS[armor + 1] then
-			table.insert(list, {item = ARMORS[armor + 1], need = early and armor < 1})
 		end
 
 		local held = store.tools.sword and store.tools.sword.itemType or 'wood_sword'
 		local ladder = table.find(DAOS, held) and DAOS or SWORDS
 		local tier = table.find(ladder, held)
-		if tier and ladder[tier + 1] then
-			table.insert(list, {item = ladder[tier + 1], need = early and tier < 2})
+		if tier == 1 then
+			table.insert(list, {item = ladder[2], need = early})
 		end
-		if blocks >= math.min(want, 40) and blocks < want then
+
+		-- The stone sword is cheap, so it comes first. After that armor beats a better sword
+		local chest = store.inventory.inventory.armor[2]
+		local armor = type(chest) == 'table' and table.find(ARMORS, chest.itemType) or 0
+		if ARMORS[armor + 1] then
+			table.insert(list, {item = ARMORS[armor + 1], need = early and armor < 1})
+		end
+		if tier and tier > 1 and ladder[tier + 1] then
+			table.insert(list, {item = ladder[tier + 1], need = false})
+		end
+		if blocks >= math.min(want, 32) and blocks < want then
 			table.insert(list, {item = 'wool_white', need = blocks < bridgeNeed + 6})
 		end
 
@@ -34104,7 +34119,7 @@ run(function()
 				state = 'Going to shop'
 				goTo(humanoid, root, shop.RootPart.Position - Vector3.new(0, 4, 0), 3)
 			end
-			return false
+			return false, true
 		end
 		if ready then return true end
 
@@ -34210,7 +34225,7 @@ run(function()
 		if dist > 9 or math.abs(enemy.pos.Y - root.Position.Y) > 5 then
 			if lineSafe(root.Position, root.Position + (dist > 0.1 and flat.Unit or Vector3.xAxis) * math.min(dist, 9)) and math.abs(enemy.pos.Y - root.Position.Y) < 5 then
 				path = nil
-				humanoid:MoveTo(aim)
+				walkTo(humanoid, aim)
 				if dist < 13 then
 					jump(humanoid)
 				end
@@ -34230,11 +34245,11 @@ run(function()
 		for _, try in {side * strafeSide, side * -strafeSide, Vector3.zero} do
 			local spot = root.Position + forward * (dist - 5) + try * 4
 			if lineSafe(root.Position, spot) then
-				humanoid:MoveTo(spot)
+				walkTo(humanoid, spot)
 				return
 			end
 		end
-		humanoid:MoveTo(lastSafe or root.Position)
+		walkTo(humanoid, lastSafe or root.Position)
 	end
 
 	-- Falling with nothing below: put a block under us and head back
@@ -34262,12 +34277,12 @@ run(function()
 		nextPlace = math.min(nextPlace, os.clock() + 0.05)
 		for _, spot in spots do
 			if solid(spot.cell) == 0 and place(spot.cell) then
-				humanoid:MoveTo(spot.cell * 3)
+				walkTo(humanoid, spot.cell * 3)
 				return true
 			end
 		end
 		if lastSafe then
-			humanoid:MoveTo(lastSafe)
+			walkTo(humanoid, lastSafe)
 		end
 		return true
 	end
@@ -34337,6 +34352,10 @@ run(function()
 		local root = entitylib.character.RootPart
 		local now = os.clock()
 		local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
+		if humanoid.Health <= 0 then
+			state = 'Dead'
+			return
+		end
 		if now >= nextScan then
 			nextScan = now + 0.2
 			refreshFilter()
@@ -34414,7 +34433,9 @@ run(function()
 		end
 
 		if not rushing then
-			local ready = prepare(humanoid, root)
+			local ready, shopping = prepare(humanoid, root)
+			-- Never walk off with iron we could have spent
+			if shopping then return end
 			local waited = now - prepStart
 			local blocks = countBlocks()
 			-- Their base being empty is worth going early for
