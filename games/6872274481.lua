@@ -34871,11 +34871,31 @@ run(function()
 		table.clear(enabledByUs)
 	end
 
+	local queueing = false
+	-- Keeps trying until the game says we're in the queue. One try right after a match often does nothing
 	local function joinQueue()
-		local current = bedwars.Store:getState()
-		if AutoDuels.Enabled and not current.Game.customMatch and current.Party.leader.userId == lplr.UserId and current.Party.queueState == 0 then
-			bedwars.QueueController:joinQueue(DUELS_QUEUE)
-		end
+		if queueing then return end
+		queueing = true
+		task.spawn(function()
+			for _ = 1, 30 do
+				task.wait(1)
+				if not AutoDuels.Enabled or not PlayAgain.Enabled then break end
+				local ok, queued = pcall(function()
+					local current = bedwars.Store:getState()
+					if current.Party.queueState ~= 0 then return true end
+					if not current.Game.customMatch and current.Party.leader.userId == lplr.UserId then
+						state = 'Queueing for the next match'
+						bedwars.QueueController:joinQueue(DUELS_QUEUE)
+					end
+				end)
+				if ok and queued then
+					state = 'In queue'
+					break
+				end
+				task.wait(1)
+			end
+			queueing = false
+		end)
 	end
 
 	local function newLife()
@@ -35395,6 +35415,7 @@ run(function()
 		Name = 'AutoDuels',
 		Function = function(callback)
 			if callback then
+				local queuedOnce = false
 				newLife()
 				table.clear(enemies)
 				state = 'Waiting for the match'
@@ -35404,14 +35425,21 @@ run(function()
 					stopMoving()
 					state = 'Match over'
 					if PlayAgain.Enabled then
-						task.delay(3 + math.random() * 2, joinQueue)
+						queuedOnce = true
+						joinQueue()
 					end
 				end))
 				if PlayAgain.Enabled and store.matchState == 2 then
-					task.delay(1, joinQueue)
+					queuedOnce = true
+					joinQueue()
 				end
 				local running = false
 				repeat
+					-- In case the match end signal never came
+					if store.matchState == 2 and not queuedOnce and PlayAgain.Enabled then
+						queuedOnce = true
+						joinQueue()
+					end
 					if store.matchState == 1 and entitylib.isAlive then
 						if not running then
 							running = true
