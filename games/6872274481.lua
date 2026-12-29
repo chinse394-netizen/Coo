@@ -33384,6 +33384,9 @@ run(function()
 	local reactAt = {}
 	local infoGui
 	local infoLabel
+	local logLines = {}
+	local nextLog = 0
+	local matchStart = 0
 
 	local rayParams = RaycastParams.new()
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -33999,7 +34002,10 @@ run(function()
 		local list = {}
 		local items = store.inventory.inventory.items
 		local want = math.clamp(math.ceil(bridgeNeed * 1.1) + 12, 16, 144)
-		if countBlocks() < want then
+		-- Enough to get started, then gear, then the rest. All wool first left us fighting with a wood sword
+		local blocks = countBlocks()
+		local early = os.clock() - prepStart < MaxPrep.Value
+		if blocks < math.min(want, early and 40 or want) then
 			table.insert(list, {item = 'wool_white', need = true})
 		end
 
@@ -34007,14 +34013,17 @@ run(function()
 		local chest = store.inventory.inventory.armor[2]
 		local armor = type(chest) == 'table' and table.find(ARMORS, chest.itemType) or 0
 		if ARMORS[armor + 1] then
-			table.insert(list, {item = ARMORS[armor + 1], need = false})
+			table.insert(list, {item = ARMORS[armor + 1], need = early and armor < 1})
 		end
 
 		local held = store.tools.sword and store.tools.sword.itemType or 'wood_sword'
 		local ladder = table.find(DAOS, held) and DAOS or SWORDS
 		local tier = table.find(ladder, held)
 		if tier and ladder[tier + 1] then
-			table.insert(list, {item = ladder[tier + 1], need = false})
+			table.insert(list, {item = ladder[tier + 1], need = early and tier < 2})
+		end
+		if blocks >= math.min(want, 40) and blocks < want then
+			table.insert(list, {item = 'wool_white', need = blocks < bridgeNeed + 6})
 		end
 
 		local _, bed = getBeds()
@@ -34380,7 +34389,7 @@ run(function()
 		end
 
 		-- Losing: go home, unless our bed is up and we'd respawn anyway
-		if noticed and healthPart * 100 < RetreatHP.Value and enemy.win < 1 and enemy.dist > 5 and not ownBed then
+		if noticed and healthPart * 100 < RetreatHP.Value and enemy.win < 1 and enemy.dist > 17 and not ownBed then
 			state = 'Backing off'
 			goTo(humanoid, root, home - Vector3.new(0, 4, 0), 2)
 			return
@@ -34457,6 +34466,37 @@ run(function()
 		goTo(humanoid, root, goal - Vector3.new(0, 3, 0), theirBed and 3.5 or 2)
 	end
 
+	-- What the bot saw and did, twice a second, saved to Coo/duelslog.txt so mistakes can be tracked down
+	local function logStep()
+		if os.clock() < nextLog or not writefile then return end
+		nextLog = os.clock() + 0.5
+		local root = entitylib.isAlive and entitylib.character.RootPart
+		if root then
+			local cell = myCell(root)
+			local step = path and path[pathIndex]
+			local armor = store.inventory.inventory.armor[2]
+			local text = string.format('%.1f %s | at %d,%d,%d hp %d hold %s wool %d iron %d armor %s sword %s', os.clock() - matchStart, state, cell.X, cell.Y, cell.Z,
+				entitylib.character.Humanoid.Health, store.hand and store.hand.tool and store.hand.tool.Name or '-', countBlocks(), currency('iron'),
+				type(armor) == 'table' and armor.itemType or '-', store.tools.sword and store.tools.sword.itemType or '-')
+			if step then
+				text ..= string.format(' | %s to %d,%d,%d step %d of %d%s', step.kind, step.cell.X, step.cell.Y, step.cell.Z, pathIndex, #path, path.full and '' or ' (not all the way)')
+			end
+			for i = 1, math.min(#enemies, 2) do
+				local enemy = enemies[i]
+				text ..= string.format(' | enemy %d studs hp %d hits %d odds %.1f', enemy.dist, enemy.health, enemy.damage, enemy.win)
+			end
+			table.insert(logLines, text)
+		else
+			table.insert(logLines, string.format('%.1f dead', os.clock() - matchStart))
+		end
+		if #logLines > 1200 then
+			table.remove(logLines, 1)
+		end
+		if #logLines % 10 == 0 then
+			pcall(writefile, 'Coo/duelslog.txt', table.concat(logLines, '\n'))
+		end
+	end
+
 	-- How many blocks the way to their bed really needs
 	local function measureRoute()
 		task.spawn(function()
@@ -34473,6 +34513,7 @@ run(function()
 			local ok, _, full, need = pcall(findPath, start, toCell(to) - UP, 3.5, 400)
 			if ok and full then
 				bridgeNeed = need
+				table.insert(logLines, 'way over needs '..need..' blocks')
 			end
 		end)
 	end
@@ -34525,6 +34566,16 @@ run(function()
 						if not running then
 							running = true
 							prepStart = os.clock()
+							matchStart = os.clock()
+							table.clear(logLines)
+							local mine, other = getTeams()
+							local own, theirs = getBeds()
+							table.insert(logLines, string.format('team %s, kit %s, spots: my spawn %s, my generator %s, their bed %s, their spawn %s', mine, tostring(store.equippedKit),
+								tostring(mapSpot(mine..'_spawn')), tostring(mapSpot(mine..'_generator')), tostring(mapSpot(other..'_bed')), tostring(mapSpot(other..'_spawn'))))
+							table.insert(logLines, string.format('beds: mine %s, theirs %s, shield %.0fs', own and tostring(posOf(own)) or 'none', theirs and tostring(posOf(theirs)) or 'none', theirs and shieldLeft(theirs) or 0))
+							for _, shop in store.shop do
+								table.insert(logLines, 'shop '..tostring(shop.Id)..' '..tostring(shop.RootPart and shop.RootPart.Position)..(shop.Shop and ' items' or ' upgrades'))
+							end
 							refreshFilter()
 							table.clear(solidCache)
 							table.clear(partCache)
@@ -34533,8 +34584,12 @@ run(function()
 						local ok, err = pcall(think)
 						if not ok then
 							warn('[AutoDuels] '..tostring(err))
+							table.insert(logLines, 'ERROR '..tostring(err))
 							task.wait(0.2)
 						end
+					end
+					if running then
+						logStep()
 					end
 					updateInfo()
 					task.wait(0.03)
