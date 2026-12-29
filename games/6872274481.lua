@@ -33351,14 +33351,21 @@ run(function()
 	local SIDES = {Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1)}
 	local SWORDS = {'wood_sword', 'stone_sword', 'iron_sword', 'diamond_sword', 'emerald_sword'}
 	local DAOS = {'wood_dao', 'stone_dao', 'iron_dao', 'diamond_dao', 'emerald_dao'}
+	local DIAGONALS = {{2, 1, 3.6}, {1, 2, 3.6}, {2, 2, 4.4}}
 	local ARMORS = {'leather_chestplate', 'iron_chestplate', 'diamond_chestplate', 'emerald_chestplate'}
 	local BREAK_TOOLS = {wool = 'shears', wood = 'wood_axe', stone = 'wood_pickaxe'}
 
 	local enabledByUs = {}
+	local runUntil = 0
+	local ignoreUntil = 0
+	local cornered = 0
+	local locked
 	local state = 'Idle'
 	local path, pathIndex, pathGoal
 	local pathId = 0
 	local planning = false
+	local replanAt = 0
+	local nextMeasure = 0
 	local nextPlan = 0
 	local bridgeNeed = 20
 	local enemies = {}
@@ -33498,6 +33505,21 @@ run(function()
 	-- Spots that got us stuck lately, so the next path goes around them
 	local avoid = {}
 	local linedUp
+	-- Where enemies stand when we want to get past them instead of fighting
+	local danger = {}
+
+	-- Every spot in this box is empty from our feet to above our head
+	local function boxClear(cell, a, m, b, n)
+		for i = 0, m do
+			for j = 0, n do
+				if i + j > 0 then
+					local at = cell + a * i + b * j
+					if solid(at + UP) > 0 or solid(at + UP * 2) > 0 or solid(at + UP * 3) > 0 then return false end
+				end
+			end
+		end
+		return true
+	end
 
 	local function findPath(start, goal, reach, blocks)
 		local heap, heapSize = {}, 0
@@ -33539,7 +33561,7 @@ run(function()
 
 		-- Bases can be 150 blocks apart. Far away it heads straight over instead of looking at every bit of void
 		local far = (start - goal).Magnitude
-		local pull = math.clamp(1.2 + (far - 25) / 40, 1.2, 2.3)
+		local pull = math.clamp(1.2 + (far - 25) / 80, 1.2, 1.7)
 		local startKey = keyOf(start)
 		cost[startKey], used[startKey], cells[startKey] = 0, 0, start
 		push(guess(start), startKey)
@@ -33569,7 +33591,19 @@ run(function()
 			local function try(to, price, kind, blocksUsed)
 				local toKey = keyOf(to)
 				if closed[toKey] or used[key] + (blocksUsed or 0) > blocks then return end
-				local total = cost[key] + price + ((avoid[toKey] or 0) > os.clock() and 12 or 0)
+				if (avoid[toKey] or 0) > os.clock() then
+					price += 12
+				end
+				for _, spot in danger do
+					if math.abs(to.X - spot.X) <= 3 and math.abs(to.Z - spot.Z) <= 3 and math.abs(to.Y - spot.Y) <= 3 then
+						price += 8
+					end
+				end
+				-- Straight bridges are faster than zigzags
+				if kind == 'bridge' and how[key] == 'bridge' and cells[parent[key]] and cells[parent[key]] - cell ~= cell - to then
+					price += 0.6
+				end
+				local total = cost[key] + price
 				if total < (cost[toKey] or math.huge) then
 					cost[toKey], parent[toKey], how[toKey], cells[toKey] = total, key, kind, to
 					used[toKey] = used[key] + (blocksUsed or 0)
@@ -33578,6 +33612,16 @@ run(function()
 			end
 
 			local headroom = solid(cell + UP * 3) == 0
+			local climb = goal.Y > cell.Y
+			for _, spot in danger do
+				if math.abs(cell.X - spot.X) <= 8 and math.abs(cell.Z - spot.Z) <= 8 and cell.Y < spot.Y + 5 then
+					climb = true
+				end
+			end
+			-- Straight up: jump and put a block under us
+			if climb and headroom and solid(cell + UP) == 0 and solid(cell + UP * 4) == 0 then
+				try(cell + UP, 4.5, 'pillar', 1)
+			end
 			for _, side in SIDES do
 				local to = cell + side
 				local floor, feet, head = solid(to), solid(to + UP), solid(to + UP * 2)
@@ -33603,13 +33647,26 @@ run(function()
 									try(far, gap + 1.2, 'leap')
 									break
 								end
+								-- Land one or two lower
+								if solid(far - UP) > 0 then
+									try(far - UP, gap + 1.4, 'leap')
+									break
+								elseif solid(far - UP * 2) > 0 then
+									try(far - UP * 2, gap + 1.6, 'leap')
+									break
+								end
+							end
+							-- Over a gap and one up
+							local high = cell + side * 2 + UP
+							if solid(high) > 0 and solid(high + UP) == 0 and solid(high + UP * 2) == 0 and solid(high + UP * 3) == 0 then
+								try(high, 3.6, 'leap')
 							end
 						end
 						-- Bridge, or a stair going up
-						if not landed or goal.Y >= cell.Y then
-							try(to, 2.2, 'bridge', 1)
+						if not landed or goal.Y >= cell.Y or climb then
+							try(to, 3, 'bridge', 1)
 						end
-						if headroom and goal.Y > cell.Y and solid(to + UP * 3) == 0 then
+						if headroom and climb and solid(to + UP * 3) == 0 then
 							try(to + UP, 5, 'stair', 2)
 						end
 					end
@@ -33634,6 +33691,27 @@ run(function()
 					end
 					if open then
 						try(to, 1.41, 'walk')
+					elseif headroom then
+						-- Jump diagonally, across a gap or up a block
+						if solid(to) > 0 then
+							if boxClear(cell, a, 1, b, 1) then
+								try(to, 2.2, 'leap')
+							end
+						else
+							for _, size in DIAGONALS do
+								local far = cell + a * size[1] + b * size[2]
+								if solid(far) > 0 then
+									if boxClear(cell, a, size[1], b, size[2]) then
+										try(far, size[3], 'leap')
+									end
+									break
+								end
+							end
+						end
+						if solid(to + UP) > 0 and solid(to + UP * 2) == 0 and solid(to + UP * 3) == 0 and solid(cell + a + UP) == 0 and solid(cell + b + UP) == 0
+							and solid(cell + a + UP * 2) == 0 and solid(cell + b + UP * 2) == 0 and solid(cell + a + UP * 3) == 0 and solid(cell + b + UP * 3) == 0 then
+							try(to + UP, 2.2, 'jump')
+						end
 					end
 				end
 			end
@@ -33705,7 +33783,7 @@ run(function()
 		local item = getBlock()
 		if not touching or not item then return false end
 		if not setHold(item, 0.35) then return false end
-		nextPlace = os.clock() + (1 / PlaceSpeed.Value) * (0.85 + math.random() * 0.3)
+		nextPlace = os.clock() + (1 / PlaceSpeed.Value) * (0.9 + math.random() * 0.2)
 		task.spawn(bedwars.placeBlock, cell * 3, item.itemType)
 		solidCache[keyOf(cell)] = nil
 		return solid(cell) > 0
@@ -33749,9 +33827,11 @@ run(function()
 		end
 
 		local moved = not pathGoal or (pathGoal - goal).Magnitude > math.max(2, (here - goal).Magnitude * 0.2)
-		if not planning and os.clock() >= nextPlan and (not path or moved or os.clock() - stuckAt > 1.2 or not path.full or pathIndex > #path) then
+		if not planning and os.clock() >= nextPlan and (not path or moved or os.clock() - stuckAt > 1.2 or not path.full or pathIndex > #path or os.clock() > replanAt) then
 			planning = true
 			nextPlan = os.clock() + 0.6
+			-- Look again now and then: someone may have built a bridge we can use
+			replanAt = os.clock() + (#danger > 0 and 1 or 4)
 			stuckAt = os.clock()
 			pathId += 1
 			local id = pathId
@@ -33772,6 +33852,7 @@ run(function()
 		-- Skip spots we already passed
 		for i = math.min(#path, pathIndex + 4), pathIndex, -1 do
 			local cell = path[i].cell
+			if path[i].kind == 'pillar' and (here.Y < cell.Y or solid(cell) == 0) then continue end
 			if math.abs(cell.X * 3 - root.Position.X) < 1.4 and math.abs(cell.Z * 3 - root.Position.Z) < 1.4 and math.abs(cell.Y - here.Y) <= 1
 				and not (path[i + 1] and path[i + 1].kind == 'leap' and humanoid.FloorMaterial == Enum.Material.Air) then
 				pathIndex = i + 1
@@ -33813,6 +33894,9 @@ run(function()
 		local offset = Vector3.new(middle.X - root.Position.X, 0, middle.Z - root.Position.Z)
 		if humanoid.FloorMaterial ~= Enum.Material.Air and solid(here) > 0 then
 			local sideways = math.abs(flat.X) > math.abs(flat.Z) and math.abs(offset.Z) or math.abs(offset.X)
+			if math.min(math.abs(flat.X), math.abs(flat.Z)) > 1.6 then
+				sideways = offset.Magnitude * 0.7
+			end
 			-- Only line up once per step, or it walks back and forth forever
 			local off = (step.kind == 'walk' and offset.Magnitude > 0.8 and not lineClear(root.Position, target)) or ((step.kind == 'jump' or step.kind == 'leap') and sideways > 0.8)
 			if not off then
@@ -33822,6 +33906,20 @@ run(function()
 				return false
 			end
 		end
+		if step.kind == 'pillar' then
+			setHold(getBlock(), 0.4)
+			if flat.Magnitude > 0.7 then
+				walkTo(humanoid, target)
+			else
+				stopMoving()
+				jump(humanoid)
+			end
+			-- Our feet are above the new block's top, so it fits under us
+			if root.Position.Y > target.Y - 0.6 then
+				place(step.cell)
+			end
+			return false
+		end
 		if step.kind == 'bridge' or step.kind == 'stair' then
 			local under = step.kind == 'stair' and step.cell - UP or step.cell
 			local ready = place(under)
@@ -33829,9 +33927,9 @@ run(function()
 				ready = place(step.cell)
 			end
 			-- Lay the next one early so the bridge keeps moving
-			local after = path[pathIndex + 1]
-			if ready and after and after.kind == 'bridge' then
-				place(after.cell)
+			for i = pathIndex + 1, pathIndex + 3 do
+				local after = path[i]
+				if not ready or not after or after.kind ~= 'bridge' or not place(after.cell) then break end
 			end
 			if ready then
 				walkTo(humanoid, target)
@@ -33948,6 +34046,8 @@ run(function()
 	end
 
 	-- Where everyone is and how a fight with them would go (above 1 = we win)
+	local speeds = {}
+
 	local function scan(root)
 		table.clear(enemies)
 		local mine = store.inventory.inventory
@@ -33956,13 +34056,17 @@ run(function()
 		for _, ent in entitylib.List do
 			if ent.Player and ent.Targetable and ent.RootPart and (ent.Health or 0) > 0 then
 				local inv = store.inventories[ent.Player] or {items = {}, armor = {}}
+				-- Averaged, so a sidestep doesn't send us the wrong way
+				local vel = ent.RootPart.AssemblyLinearVelocity
+				vel = speeds[ent.Player] and speeds[ent.Player] * 0.6 + vel * 0.4 or vel
+				speeds[ent.Player] = vel
 				local health = ent.Health / (1 - armorOf(inv.armor))
 				-- We often can't see what they carry, so expect a stone sword
 				local damage = math.max(damageOf(inv.items), 25)
 				table.insert(enemies, {
 					ent = ent,
 					pos = ent.RootPart.Position,
-					vel = ent.RootPart.AssemblyLinearVelocity,
+					vel = vel,
 					dist = (ent.RootPart.Position - root.Position).Magnitude,
 					health = ent.Health,
 					damage = damage,
@@ -33973,6 +34077,28 @@ run(function()
 		table.sort(enemies, function(a, b)
 			return a.dist < b.dist
 		end)
+		-- Stay on one person. Only switch when someone else is a lot closer, or is close and nearly dead
+		local nearest = enemies[1]
+		local pick
+		for i, enemy in enemies do
+			if enemy.ent.Player == locked then
+				pick = i
+			end
+		end
+		if nearest then
+			local current = pick and enemies[pick]
+			if not current or nearest.dist < current.dist - math.max(8, current.dist * 0.35) then
+				pick = 1
+			end
+			for i, enemy in enemies do
+				if enemy.dist < 16 and enemy.health <= 30 and enemies[pick].health > 45 then
+					pick = i
+				end
+			end
+			local enemy = table.remove(enemies, pick)
+			table.insert(enemies, 1, enemy)
+			locked = enemy.ent.Player
+		end
 	end
 
 	local function countNear(pos, range)
@@ -34022,6 +34148,13 @@ run(function()
 		return item and item.amount or 0
 	end
 
+	local function canPay(name)
+		local ok, item = pcall(bedwars.Shop.getShopItem, name, lplr)
+		if not ok or not item or item.disabled or item.lockedByForge or not item.price then return nil end
+		if item.ignoredByKit and table.find(item.ignoredByKit, store.equippedKit or '') then return nil end
+		return currency(item.currency) >= item.price, item
+	end
+
 	-- What to get next, most important first. The first ones are needed before we rush
 	local function shoppingList()
 		local list = {}
@@ -34031,7 +34164,7 @@ run(function()
 		local blocks = countBlocks()
 		local early = os.clock() - prepStart < MaxPrep.Value
 		if blocks < math.min(want, early and 32 or want) then
-			table.insert(list, {item = 'wool_white', need = true})
+			table.insert(list, {item = 'wool_white', need = blocks < math.max(bridgeNeed + 8, 14)})
 		end
 
 		local held = store.tools.sword and store.tools.sword.itemType or 'wood_sword'
@@ -34045,10 +34178,24 @@ run(function()
 		local chest = store.inventory.inventory.armor[2]
 		local armor = type(chest) == 'table' and table.find(ARMORS, chest.itemType) or 0
 		if ARMORS[armor + 1] then
-			table.insert(list, {item = ARMORS[armor + 1], need = early and armor < 1})
+			local best = armor + 1
+			for i = #ARMORS, armor + 2, -1 do
+				if canPay(ARMORS[i]) then
+					best = i
+					break
+				end
+			end
+			table.insert(list, {item = ARMORS[best], need = false})
 		end
 		if tier and tier > 1 and ladder[tier + 1] then
-			table.insert(list, {item = ladder[tier + 1], need = false})
+			local best = tier + 1
+			for i = #ladder, tier + 2, -1 do
+				if canPay(ladder[i]) then
+					best = i
+					break
+				end
+			end
+			table.insert(list, {item = ladder[best], need = false})
 		end
 		if blocks >= math.min(want, 32) and blocks < want then
 			table.insert(list, {item = 'wool_white', need = blocks < bridgeNeed + 6})
@@ -34076,13 +34223,6 @@ run(function()
 		return best, bestDist
 	end
 
-	local function canPay(name)
-		local ok, item = pcall(bedwars.Shop.getShopItem, name, lplr)
-		if not ok or not item or item.disabled or item.lockedByForge or not item.price then return nil end
-		if item.ignoredByKit and table.find(item.ignoredByKit, store.equippedKit or '') then return nil end
-		return currency(item.currency) >= item.price, item
-	end
-
 	local function buy(shop, item)
 		nextBuy = os.clock() + 0.35 + math.random() * 0.2
 		task.spawn(function()
@@ -34104,6 +34244,9 @@ run(function()
 	end
 
 	local lastIron, ironAt = -1, 0
+	local SHOP_RANGE = 8.5
+	local atShop = false
+	local shopStart
 
 	-- Get resources and shop. Returns true when we have what we need
 	local function prepare(humanoid, root)
@@ -34124,15 +34267,33 @@ run(function()
 		end
 
 		local shop, dist = nearShop(root)
+		-- Wait for enough iron to buy a few things in one trip
+		if target and shop and not atShop and dist >= SHOP_RANGE and target.itemType == 'wool_white' and currency('iron') < 28 and not ready and os.clock() - prepStart < MaxPrep.Value then
+			target = nil
+		end
+		if not target then
+			atShop = false
+			shopStart = nil
+		end
 		if target and shop then
-			if dist < 16 then
+			atShop = true
+			shopStart = shopStart or os.clock()
+			-- Right in front of the shop like a normal player. A bit further only when we can't get closer
+			local tried = os.clock() - shopStart
+			if tried > 7 then
+				SHOP_RANGE = 16
+			elseif tried > 4 and dist < 13 then
+				SHOP_RANGE = 13
+			end
+			if dist < SHOP_RANGE then
+				stopMoving()
 				if os.clock() >= nextBuy then
 					state = 'Buying '..target.itemType
 					buy(shop, target)
 				end
 			else
 				state = 'Going to shop'
-				goTo(humanoid, root, shop.RootPart.Position - Vector3.new(0, 4, 0), 3)
+				goTo(humanoid, root, shop.RootPart.Position - Vector3.new(0, 4, 0), 1.9)
 			end
 			return false, true
 		end
@@ -34158,7 +34319,7 @@ run(function()
 	local function coverBed(humanoid, root, bed)
 		-- Don't stand there forever over one spot it can't reach
 		coverStart = coverStart or os.clock()
-		if countBlocks() < 4 or os.clock() - coverStart > 20 then return true end
+		if countBlocks() < 4 or os.clock() - coverStart > 10 then return true end
 		local center = toCell(posOf(bed))
 		local handler = bedwars.BlockController:getHandlerRegistry():getHandler(bed.Name)
 		local parts = handler and handler:getContainedPositions(bed) or {center}
@@ -34189,8 +34350,8 @@ run(function()
 	end
 
 	-- Two blocks behind us on a bridge, so someone chasing has to stop
-	local function wallBehind(root, moveDir)
-		if not WallBehind.Enabled or countBlocks() < bridgeNeed * 0.5 + 4 then return end
+	local function wallBehind(root, moveDir, always)
+		if not WallBehind.Enabled or countBlocks() < (always and 3 or bridgeNeed * 0.5 + 4) then return end
 		for _, enemy in enemies do
 			local away = enemy.pos - root.Position
 			if enemy.dist > 7 and enemy.dist < 22 and away.Magnitude > 0 and away.Unit:Dot(moveDir) < -0.6 then
@@ -34232,47 +34393,58 @@ run(function()
 		end)
 	end
 
-	-- Chase, strafe around them and never step off an edge
+	-- Where they will be when we get there, so we cut them off instead of following
+	local function meetAt(root, enemy)
+		local flat = Vector3.new(enemy.vel.X, 0, enemy.vel.Z)
+		if flat.Magnitude < 5 or enemy.dist < 9 then return enemy.pos end
+		local spot = enemy.pos + flat * math.min(enemy.dist / 28, 1.4)
+		return groundAt(spot, 14) and spot or enemy.pos
+	end
+
+	-- Chase, circle one way around them and never step off an edge
 	local function fight(humanoid, root, enemy)
 		state = 'Fighting '..enemy.ent.Player.Name
 		local sword = getSword()
 		if sword then
 			setHold(sword, 0.4)
 		end
-		local aim = enemy.pos + Vector3.new(enemy.vel.X, 0, enemy.vel.Z) * 0.2
-		local flat = Vector3.new(aim.X - root.Position.X, 0, aim.Z - root.Position.Z)
-		local dist = flat.Magnitude
 		if enemy.dist < 15 then
 			swing()
 		end
+		local aim = meetAt(root, enemy)
+		local flat = Vector3.new(aim.X - root.Position.X, 0, aim.Z - root.Position.Z)
+		local dist = flat.Magnitude
+		local forward = dist > 0.1 and flat.Unit or Vector3.xAxis
 		if dist > 9 or math.abs(enemy.pos.Y - root.Position.Y) > 5 then
-			if lineSafe(root.Position, root.Position + (dist > 0.1 and flat.Unit or Vector3.xAxis) * math.min(dist, 9)) and math.abs(enemy.pos.Y - root.Position.Y) < 5 then
+			if math.abs(enemy.pos.Y - root.Position.Y) < 5 and lineSafe(root.Position, root.Position + forward * math.min(dist, 9)) and lineClear(root.Position, root.Position + forward * math.min(dist, 6)) then
 				path = nil
 				walkTo(humanoid, aim)
 				if dist < 13 then
 					jump(humanoid)
 				end
 			else
-				goTo(humanoid, root, enemy.pos - Vector3.new(0, 4, 0), 2)
+				goTo(humanoid, root, aim - Vector3.new(0, 4, 0), 2)
 			end
 			return
 		end
 
 		path = nil
-		if os.clock() >= nextStrafe then
-			nextStrafe = os.clock() + 0.25 + math.random() * 0.5
-			strafeSide = math.random() < 0.7 and -strafeSide or strafeSide
-		end
-		local forward = dist > 0.1 and flat.Unit or Vector3.xAxis
 		local side = Vector3.new(-forward.Z, 0, forward.X)
-		for _, try in {side * strafeSide, side * -strafeSide, Vector3.zero} do
-			local spot = root.Position + forward * (dist - 7) + try * 4
-			if lineSafe(root.Position, spot) then
+		-- Keep circling the same way. Turn only at an edge or a wall, or once in a while
+		if os.clock() >= nextStrafe then
+			nextStrafe = os.clock() + 1.2 + math.random() * 1.2
+			strafeSide = -strafeSide
+		end
+		for i = 1, 2 do
+			local spot = root.Position + forward * (dist - 7) + side * strafeSide * 4
+			if lineSafe(root.Position, spot) and lineClear(root.Position, spot) then
 				walkTo(humanoid, spot)
 				return
 			end
+			strafeSide = -strafeSide
+			nextStrafe = os.clock() + 1
 		end
-		walkTo(humanoid, lastSafe or root.Position)
+		walkTo(humanoid, lineSafe(root.Position, root.Position + forward * (dist - 7)) and root.Position + forward * (dist - 7) or lastSafe or root.Position)
 	end
 
 	-- Falling with nothing below: put a block under us and head back
@@ -34375,12 +34547,88 @@ run(function()
 		lastSafe, stuckPos = nil, nil
 		movedAt = os.clock()
 		lastHealth = 100
+		atShop, shopStart = false, nil
+		runUntil, ignoreUntil = 0, 0
+		nextMeasure = os.clock() + 1
 		prepStart, coverStart = os.clock(), nil
 		ironAt = os.clock()
 	end
 
 	local holdStart
 	local nextUpgrade = 0
+	local nextLoot = 0
+	local wasOver = false
+	local fightWith, fightStart, fightHealth
+	local lootSkip = {}
+	local LOOT = {emerald = true, diamond = true, iron = true}
+
+	-- Our personal chest keeps emeralds and diamonds safe when we die. Take them out at home, where the shop is
+	local function useChests(root, atHome)
+		if os.clock() < nextLoot then return end
+		nextLoot = os.clock() + 0.6
+		local remotes = bedwars.Client:GetNamespace('Inventory')
+		for _, box in collectionService:GetTagged('chest') do
+			if not box:IsA('BasePart') or (box.Position - root.Position).Magnitude > 9 then continue end
+			if collectionService:HasTag(box, 'personal-chest') then
+				local folder = lplr.PlayerGui:FindFirstChild('PrivateInventory')
+				local mine = folder and folder:FindFirstChild(lplr.Name..'_personal')
+				if mine and atHome then
+					for _, item in mine:GetChildren() do
+						if item:IsA('Accessory') and LOOT[item.Name] then
+							task.spawn(pcall, function()
+								remotes:Get('ChestGetItem'):CallServer(mine, item)
+							end)
+						end
+					end
+				elseif mine then
+					for _, name in {'emerald', 'diamond'} do
+						local item = getItem(name)
+						if item then
+							task.spawn(pcall, function()
+								remotes:Get('ChestGiveItem'):CallServer(mine, item.tool)
+							end)
+						end
+					end
+				end
+			else
+				local value = box:FindFirstChild('ChestFolderValue')
+				local chest = value and value.Value
+				if not chest then continue end
+				local opened = false
+				for _, item in chest:GetChildren() do
+					if item:IsA('Accessory') and LOOT[item.Name] then
+						if not opened then
+							opened = true
+							remotes:Get('SetObservedChest'):SendToServer(chest)
+						end
+						task.spawn(pcall, function()
+							remotes:Get('ChestGetItem'):CallServer(chest, item)
+						end)
+					end
+				end
+				if opened then
+					task.delay(0.3, function()
+						remotes:Get('SetObservedChest'):SendToServer(nil)
+					end)
+				end
+			end
+		end
+	end
+
+	-- Emeralds and diamonds lying close by are worth a few steps
+	local function nearbyLoot(root)
+		local best, bestDist
+		for _, drop in collectionService:GetTagged('ItemDrop') do
+			local part = (drop.Name == 'emerald' or drop.Name == 'diamond') and (drop:IsA('BasePart') and drop or drop:FindFirstChild('Handle'))
+			if part and (lootSkip[part] or 0) < 2.5 then
+				local dist = (part.Position - root.Position).Magnitude
+				if dist < 26 and (not bestDist or dist < bestDist) and math.abs(part.Position.Y - root.Position.Y) < 7 and lineSafe(root.Position, part.Position) and lineClear(root.Position, part.Position) then
+					best, bestDist = part, dist
+				end
+			end
+		end
+		return best
+	end
 
 	local function think()
 		local humanoid = entitylib.character.Humanoid
@@ -34435,27 +34683,98 @@ run(function()
 		if bedPos and bedDist < 15 and shieldLeft(theirBed) <= 0 then
 			local _, breakTime = studyBed(theirBed)
 			local myHealth = humanoid.Health / (1 - armorOf(store.inventory.inventory.armor))
-			local alive = enemy and enemy.dist < 20 and myHealth / (enemy.damage * countNear(root.Position, 20)) * 0.35 or math.huge
+			-- With our bed up a death only costs a few seconds, so take the trade
+			local alive = enemy and enemy.dist < 20 and myHealth / (enemy.damage * countNear(root.Position, 20)) * (ownBed and 0.7 or 0.35) or math.huge
 			if alive > breakTime then
 				breakBed(humanoid, root, theirBed)
 				return
 			end
 		end
 
-		-- Losing: go home, unless our bed is up and we'd respawn anyway
-		if noticed and healthPart * 100 < RetreatHP.Value and enemy.win < 1 and enemy.dist > 17 and not ownBed then
-			state = 'Backing off'
-			goTo(humanoid, root, home - Vector3.new(0, 4, 0), 2)
+		local homeDist = (home - root.Position).Magnitude
+		pcall(useChests, root, homeDist < 80)
+
+		-- Low: run for it, unless they are just as low and one more hit wins it
+		if noticed and healthPart * 100 < RetreatHP.Value and enemy.health > 35 and enemy.win < 1.2 and bedDist > 30 and now > cornered then
+			runUntil = now + 2.5
+		end
+		if now < runUntil and enemy and enemy.dist < 60 and not (enemy.dist < 16 and enemy.health <= 35) then
+			state = 'Running away'
+			table.clear(danger)
+			local vel = root.AssemblyLinearVelocity
+			local flatVel = Vector3.new(vel.X, 0, vel.Z)
+			if flatVel.Magnitude > 4 then
+				wallBehind(root, flatVel.Unit, true)
+			end
+			local away = Vector3.new(root.Position.X - enemy.pos.X, 0, root.Position.Z - enemy.pos.Z)
+			local toHome = Vector3.new(home.X - root.Position.X, 0, home.Z - root.Position.Z)
+			if homeDist > 25 and (away.Magnitude < 0.1 or away.Unit:Dot(toHome.Unit) > -0.3) then
+				goTo(humanoid, root, home - Vector3.new(0, 4, 0), 3)
+			else
+				-- They're between us and home: get away in the safest direction
+				path = nil
+				local best, bestScore
+				for i = 0, 7 do
+					local dir = Vector3.new(math.cos(i * math.pi / 4), 0, math.sin(i * math.pi / 4))
+					local spot = root.Position + dir * 9
+					if lineSafe(root.Position, spot) and lineClear(root.Position, spot) then
+						local score = (spot - enemy.pos).Magnitude
+						if not bestScore or score > bestScore then
+							best, bestScore = spot, score
+						end
+					end
+				end
+				if best and bestScore > enemy.dist + 2 then
+					walkTo(humanoid, best)
+				else
+					-- Nowhere to go, so go down swinging
+					cornered = now + 3
+					runUntil = 0
+					fight(humanoid, root, enemy)
+				end
+			end
 			return
 		end
 
-		if noticed and (enemy.dist < 14 or lineSafe(root.Position, enemy.pos) and (enemy.dist < 20 or enemy.win > 0.7)) then
+		-- Outnumbered or outmatched on the way to their bed: build over them instead of trading hits
+		local over = false
+		table.clear(danger)
+		if rushing and bedPos and enemy and enemy.dist > 6.5 and enemy.dist < 45 and countBlocks() > (wasOver and 2 or 14) and (enemy.win < 0.75 or countNear(root.Position, 45) > 1 or now < ignoreUntil) then
+			over = true
+			for _, other in enemies do
+				if other.dist < 45 then
+					table.insert(danger, toCell(other.pos - Vector3.new(0, 4.5, 0)))
+				end
+			end
+		end
+		if over ~= wasOver then
+			wasOver = over
+			replanAt = 0
+			nextPlan = 0
+		end
+		if over and enemy.dist < 15 then
+			swing()
+		end
+		-- Already above them: keep going
+		local above = over and root.Position.Y > enemy.pos.Y + 5
+
+		if noticed and not above and now >= ignoreUntil and not (over and enemy.dist > 10) and (enemy.dist < 14 or lineSafe(root.Position, enemy.pos) and (enemy.dist < 20 or enemy.win > 0.7)) then
 			holdStart = nil
+			-- Getting nowhere with this one: stop and go for the bed
+			if fightWith ~= enemy.ent.Player or enemy.health < fightHealth - 8 then
+				fightWith, fightStart, fightHealth = enemy.ent.Player, now, enemy.health
+			elseif now - fightStart > 6 and bedPos then
+				fightWith = nil
+				ignoreUntil = now + 7
+			end
 			fight(humanoid, root, enemy)
 			return
 		end
+		if not noticed then
+			fightWith = nil
+		end
 		-- A gap between us: keep the sword out and let them come. Building right now gets us killed
-		if noticed and enemy.dist < 20 and grounded and lastSafe then
+		if noticed and not over and enemy.dist < 20 and grounded and lastSafe then
 			holdStart = holdStart or now
 			if now - holdStart < 3 then
 				state = 'Holding ground'
@@ -34515,10 +34834,16 @@ run(function()
 			local blocks = countBlocks()
 			-- Their base being empty is worth going early for
 			local empty = theirBed and #enemies > 0 and countNear(bedPos, 40) == 0
+			-- They can't come back and one is nearly dead: go now
+			for _, weak in enemies do
+				if not theirBed and weak.health < 45 then
+					empty = true
+				end
+			end
 			-- No iron coming in: go with what we have
 			local dry = waited > 15 and now - ironAt > 9 and blocks >= math.max(bridgeNeed * 0.7, 16)
 			if not ready and not dry and not (waited > MaxPrep.Value and blocks >= bridgeNeed + 6) and not (waited > MaxPrep.Value * 2 and blocks >= 12) and not (empty and blocks >= bridgeNeed + 4 and waited > 10) then return end
-			if ownBed and CoverBed.Enabled and waited < MaxPrep.Value + 15 and blocks > bridgeNeed * 1.1 + 6 and not coverBed(humanoid, root, ownBed) then return end
+			if ownBed and CoverBed.Enabled and waited < MaxPrep.Value + 15 and blocks > bridgeNeed * 1.1 + 14 and not coverBed(humanoid, root, ownBed) then return end
 			if theirBed and shieldLeft(theirBed) > 6 then
 				state = 'Waiting for their bed shield'
 				local generator = mapSpot(mine..'_generator')
@@ -34546,16 +34871,29 @@ run(function()
 			end
 		end
 
-		local goal = bedPos or (enemy and enemy.pos) or mapSpot(other..'_spawn')
+		if not enemy or enemy.dist > 40 then
+			local loot = nearbyLoot(root)
+			if loot and not (bedPos and bedDist < 60) then
+				lootSkip[loot] = (lootSkip[loot] or 0) + 0.04
+				state = 'Grabbing loot'
+				path = nil
+				walkTo(humanoid, loot.Position)
+				return
+			end
+		end
+
+		local goal = bedPos or (enemy and meetAt(root, enemy)) or mapSpot(other..'_spawn')
 		if not goal then
 			state = 'Waiting'
 			stopMoving()
 			return
 		end
 		-- Health comes back a few seconds after the last hit, so wait for it before walking into them
-		if healthPart < 0.55 and grounded and (not enemy or enemy.dist > 32) then
+		-- Never when their bed is open, that's when to go
+		local open = bedPos and countNear(bedPos, 50) == 0 and (bedDist < 200 or #enemies == 0)
+		if healthPart < (ownBed and 0.35 or 0.55) and grounded and not open and bedDist > 60 and (not enemy or enemy.dist > 32) then
 			healStart = healStart or now
-			if now - healStart < 9 then
+			if now - healStart < (ownBed and 4 or 8) then
 				state = 'Healing up'
 				stopMoving()
 				return
@@ -34563,7 +34901,7 @@ run(function()
 		else
 			healStart = nil
 		end
-		state = theirBed and 'Rushing bed' or 'Finishing them'
+		state = over and 'Building over them' or theirBed and 'Rushing bed' or 'Finishing them'
 		-- Ran out of blocks on the way with a gap left: go back for more
 		if path and path.full == false and countBlocks() < 2 and not planning then
 			rushing = false
@@ -34623,8 +34961,9 @@ run(function()
 					break
 				end
 			end
+			table.clear(solidCache)
 			local ok, _, full, need = pcall(findPath, start, toCell(to) - UP, 3.5, 400)
-			if ok and full then
+			if ok and full and need ~= bridgeNeed then
 				bridgeNeed = need
 				table.insert(logLines, 'way over needs '..need..' blocks')
 			end
@@ -34692,6 +35031,15 @@ run(function()
 							refreshFilter()
 							table.clear(solidCache)
 							table.clear(partCache)
+							nextMeasure = os.clock() + 8
+							SHOP_RANGE = 8.5
+							locked = nil
+							table.clear(lootSkip)
+							measureRoute()
+						end
+						-- Bridges from before are still there, so we may need a lot less this time
+						if not rushing and os.clock() >= nextMeasure then
+							nextMeasure = os.clock() + 8
 							measureRoute()
 						end
 						local ok, err = pcall(think)
@@ -34757,14 +35105,15 @@ run(function()
 		Name = 'Retreat at HP',
 		Min = 0,
 		Max = 80,
-		Default = 30,
+		Default = 35,
 		Suffix = '%',
-		Tooltip = 'Only backs off when your bed is gone'
+		Tooltip = 'Runs away below this, unless they are nearly dead too'
 	})
 	PlaceSpeed = AutoDuels:CreateSlider({
-		Name = 'Blocks per second',
+		Name = 'Build speed',
 		Min = 4,
-		Max = 14,
-		Default = 9
+		Max = 20,
+		Default = 12,
+		Tooltip = 'Blocks per second. The game itself allows 12'
 	})
 end)
