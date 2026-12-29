@@ -34312,14 +34312,22 @@ run(function()
 
 	local function breakBed(humanoid, root, bed)
 		state = 'Breaking bed'
-		stopMoving()
+		-- Get right next to it so more sides are open to hit
+		local spot = posOf(bed)
+		local away = Vector3.new(spot.X - root.Position.X, 0, spot.Z - root.Position.Z)
+		if away.Magnitude > 6 and lineSafe(root.Position, spot) and lineClear(root.Position, root.Position + away.Unit * 3) then
+			walkTo(humanoid, spot)
+		else
+			stopMoving()
+		end
 		local kind = studyBed(bed)
 		local tool = kind and store.tools[kind] or store.tools.stone or store.tools.wood or store.tools.wool
-		if tool then
+		-- KingDraco does it when it's on, and picks the tool for each block. Without it, or with no tool, break it ourselves
+		local draco = vape.Modules.KingDraco
+		local hand = store.hand.tool and bedwars.ItemMeta[store.hand.tool.Name]
+		if tool and not (draco and draco.Enabled and hand and hand.breakBlock) then
 			setHold(tool, 0.5)
 		end
-		-- KingDraco does it when it's on. Without it, or with no tool in hand, break it ourselves
-		local draco = vape.Modules.KingDraco
 		if (not draco or not draco.Enabled or not tool) and os.clock() >= nextBreak then
 			nextBreak = os.clock() + 0.3
 			task.spawn(bedwars.breakBlock, bed, true, true, nil, true)
@@ -34474,6 +34482,29 @@ run(function()
 					return
 				end
 			end
+		end
+
+		-- They're coming: wait at our bed instead of standing at the generator
+		if ownBed and not rushing then
+			local ownPos = posOf(ownBed)
+			for _, raider in enemies do
+				local gap = raider.pos - ownPos
+				if gap.Magnitude < 110 and (gap.Magnitude < 60 or raider.vel:Dot(gap) < 0) then
+					state = 'Guarding bed'
+					goTo(humanoid, root, ownPos - Vector3.new(0, 1.5, 0), 2.5)
+					return
+				end
+			end
+		end
+		-- Someone is in our base: help our teammate instead of watching
+		if not rushing and enemy and enemy.dist < 60 and enemy.win > 0.6 and (enemy.pos - home).Magnitude < 100 then
+			state = 'Clearing our base'
+			local sword = getSword()
+			if sword and enemy.dist < 30 then
+				setHold(sword, 0.4)
+			end
+			goTo(humanoid, root, enemy.pos - Vector3.new(0, 3, 0), 2)
+			return
 		end
 
 		if not rushing then
