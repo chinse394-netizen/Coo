@@ -18614,6 +18614,7 @@ run(function()
 
 	local gui = Instance.new('ScreenGui')
 	gui.Name = 'StaffHUD'
+	vape.StaffHudGui = gui
 	gui.ResetOnSpawn = false
 	gui.DisplayOrder = 15
 	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
@@ -33163,5 +33164,171 @@ run(function()
 		Name = 'Stop when hit',
 		Default = true,
 		Tooltip = 'Gives your camera back when someone hits you'
+	})
+end)
+
+-- Hides your visuals while you fight and brings them back when you stop swinging
+run(function()
+	local HideVisuals
+	local ShowDelay
+	local NearOnly
+	local NearRange
+	local HideOverlays
+	local visualNames = {
+		'ESP', 'Chams', 'Tracers', 'Arrows', 'NameTags', 'NameTagsTestNew', 'Health', 'Search', 'Waypoints',
+		'LootESP', 'StorageESP', 'KitESP', 'BedPlates', 'BedESP', 'GeneratorESP', 'GroveEsp'
+	}
+	local hiding = false
+	local hiddenProfile
+	local hiddenModules = {}
+	local hudParent
+
+	local function setOverlays(visible)
+		for _, overlay in vape.Categories do
+			if overlay.Type == 'Overlay' and overlay.Object and overlay.Button and overlay.Button.Enabled and overlay.Pinned then
+				overlay.Object.Visible = visible
+			end
+		end
+	end
+
+	local function hideAll()
+		hiding = true
+		hiddenProfile = vape.Profile
+		for _, name in visualNames do
+			local module = vape.Modules[name]
+			if module and module.Enabled then
+				table.insert(hiddenModules, module)
+				module:Toggle(true)
+			end
+		end
+		local hud = vape.StaffHudGui
+		if hud and hud.Parent then
+			hudParent = hud.Parent
+			hud.Parent = nil
+		end
+		if HideOverlays.Enabled then
+			setOverlays(false)
+		end
+	end
+
+	local function showAll()
+		hiding = false
+		-- After switching profile the new one already set its own visuals
+		if vape.Profile == hiddenProfile then
+			for _, module in hiddenModules do
+				if not module.Enabled then
+					module:Toggle(true)
+				end
+			end
+		end
+		table.clear(hiddenModules)
+		if hudParent and vape.StaffHudGui then
+			vape.StaffHudGui.Parent = hudParent
+		end
+		hudParent = nil
+		setOverlays(true)
+	end
+
+	-- The auto save runs mid-fight too, so save hidden visuals as on or they would stay off next time
+	local oldSave = vape.Save
+	vape.Save = function(self, ...)
+		local count = hiding and vape.Profile == hiddenProfile and #hiddenModules or 0
+		local flipped = {}
+		for i = 1, count do
+			local module = hiddenModules[i]
+			if not module.Enabled then
+				module.Enabled = true
+				table.insert(flipped, module)
+			end
+		end
+		local ok, err = pcall(oldSave, self, ...)
+		for _, module in flipped do
+			module.Enabled = false
+		end
+		if not ok then
+			error(err, 0)
+		end
+	end
+
+	HideVisuals = vape.Categories.Render:CreateModule({
+		Name = 'HideVisuals',
+		Function = function(callback)
+			if callback then
+				local controller = bedwars.SwordController
+				local lastSwing = controller.lastSwing
+				local lastAttack = controller.lastAttack
+				local swungAt = -math.huge
+				HideVisuals:Clean(runService.Heartbeat:Connect(function()
+					local now = os.clock()
+					-- lastSwing is your own clicks, lastAttack is KillauraV2 hitting for you
+					if controller.lastSwing ~= lastSwing or controller.lastAttack ~= lastAttack then
+						lastSwing = controller.lastSwing
+						lastAttack = controller.lastAttack
+						if store.hand and store.hand.toolType == 'sword' then
+							local near = true
+							if not hiding and NearOnly.Enabled then
+								near = entitylib.EntityPosition({
+									Range = NearRange.Value,
+									Part = 'RootPart',
+									Players = true
+								}) ~= nil
+							end
+							if near then
+								swungAt = now
+							end
+						end
+					end
+					local fighting = now - swungAt < ShowDelay.Value
+					if fighting and not hiding then
+						hideAll()
+					elseif hiding and not fighting then
+						showAll()
+					end
+				end))
+			elseif hiding then
+				if vape.Loaded == nil then
+					-- The whole script is closing, so leave everything off
+					hiding = false
+					table.clear(hiddenModules)
+				else
+					showAll()
+				end
+			end
+		end,
+		Tooltip = 'Hides ESP, nametags, bed plates and the staff counter while you swing your sword.\nThey come back when you stop.'
+	})
+	ShowDelay = HideVisuals:CreateSlider({
+		Name = 'Show again after',
+		Min = 0.5,
+		Max = 10,
+		Default = 2,
+		Decimal = 10,
+		Suffix = 's',
+		Tooltip = 'How long after your last swing they come back'
+	})
+	HideOverlays = HideVisuals:CreateToggle({
+		Name = 'Hide overlays',
+		Default = true,
+		Tooltip = 'Also hides the pinned ones: module list, radar and target info'
+	})
+	NearOnly = HideVisuals:CreateToggle({
+		Name = 'Only near players',
+		Function = function(callback)
+			if NearRange then
+				NearRange.Object.Visible = callback
+			end
+		end,
+		Tooltip = 'Swinging with no enemy around does not hide them'
+	})
+	NearRange = HideVisuals:CreateSlider({
+		Name = 'Near range',
+		Min = 10,
+		Max = 60,
+		Default = 30,
+		Darker = true,
+		Visible = false,
+		Suffix = function(val)
+			return val == 1 and 'stud' or 'studs'
+		end
 	})
 end)
