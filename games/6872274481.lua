@@ -33332,3 +33332,1247 @@ run(function()
 		end
 	})
 end)
+
+-- Plays Duels for you: gets iron, shops, covers the bed, finds the fastest way over, breaks their bed and finishes them
+run(function()
+	local AutoDuels
+	local UseModules
+	local UseKit
+	local CoverBed
+	local WallBehind
+	local PlayAgain
+	local ShowInfo
+	local MaxPrep
+	local RetreatHP
+	local PlaceSpeed
+
+	local DUELS_QUEUE = 'bedwars_duels'
+	local UP = Vector3.new(0, 1, 0)
+	local SIDES = {Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1)}
+	local SWORDS = {'wood_sword', 'stone_sword', 'iron_sword', 'diamond_sword', 'emerald_sword'}
+	local DAOS = {'wood_dao', 'stone_dao', 'iron_dao', 'diamond_dao', 'emerald_dao'}
+	local ARMORS = {'leather_chestplate', 'iron_chestplate', 'diamond_chestplate', 'emerald_chestplate'}
+	local BREAK_TOOLS = {wool = 'shears', wood = 'wood_axe', stone = 'wood_pickaxe'}
+
+	local enabledByUs = {}
+	local state = 'Idle'
+	local path, pathIndex, pathGoal
+	local pathId = 0
+	local planning = false
+	local nextPlan = 0
+	local bridgeNeed = 20
+	local enemies = {}
+	local nextScan = 0
+	local prepStart = 0
+	local coverStart
+	local rushing = false
+	local lastSafe
+	local lastHealth = 100
+	local nextPlace = 0
+	local nextSwing = 0
+	local nextStrafe = 0
+	local strafeSide = 1
+	local nextBuy = 0
+	local nextAbility = 0
+	local nextBreak = 0
+	local holdUntil = 0
+	local holding
+	local stuckPos
+	local stuckAt = 0
+	local movedAt = 0
+	local reactAt = {}
+	local infoGui
+	local infoLabel
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	local overlapParams = OverlapParams.new()
+	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	-- Grid: one block is 3 studs. A spot is the block you stand ON, so the two above it must be empty
+	local solidCache = {}
+
+	local function keyOf(cell)
+		return (cell.X + 2048) * 16777216 + (cell.Y + 2048) * 4096 + cell.Z + 2048
+	end
+
+	local function toCell(pos)
+		return Vector3.new(math.round(pos.X / 3), math.round(pos.Y / 3), math.round(pos.Z / 3))
+	end
+
+	-- 0 = empty, 1 = a block we could break, 2 = map or bed
+	local function solid(cell)
+		local key = keyOf(cell)
+		local known = solidCache[key]
+		if known then
+			return known
+		end
+		local result = 0
+		local block = bedwars.BlockController:getStore():getBlockAt(cell)
+		if block then
+			result = (block:GetAttribute('NoBreak') or block.Name == 'bed') and 2 or 1
+		else
+			for _, part in workspace:GetPartBoundsInBox(CFrame.new(cell * 3), Vector3.new(2.4, 2.4, 2.4), overlapParams) do
+				if part.CanCollide and part.Transparency < 1 then
+					result = 2
+					break
+				end
+			end
+		end
+		solidCache[key] = result
+		return result
+	end
+
+	local function refreshFilter()
+		local ignore = {gameCamera}
+		for _, ent in entitylib.List do
+			if ent.Character then
+				table.insert(ignore, ent.Character)
+			end
+		end
+		if lplr.Character then
+			table.insert(ignore, lplr.Character)
+		end
+		for _, drop in collectionService:GetTagged('ItemDrop') do
+			table.insert(ignore, drop)
+		end
+		rayParams.FilterDescendantsInstances = ignore
+		overlapParams.FilterDescendantsInstances = ignore
+	end
+
+	local function groundAt(pos, depth)
+		return workspace:Raycast(pos, Vector3.new(0, -(depth or 9), 0), rayParams) ~= nil
+	end
+
+	local function lineSafe(fromPos, toPos)
+		local flat = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
+		local dist = flat.Magnitude
+		if dist < 0.1 then
+			return groundAt(fromPos)
+		end
+		for step = 1.5, dist, 1.5 do
+			if not groundAt(fromPos + flat.Unit * step) then
+				return false
+			end
+		end
+		return groundAt(fromPos + flat)
+	end
+
+	-- Nothing in the way of our whole body on a straight line
+	local function lineClear(fromPos, toPos)
+		local flat = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
+		local dist = flat.Magnitude
+		if dist < 0.1 then return true end
+		local side = Vector3.new(-flat.Unit.Z, 0, flat.Unit.X)
+		local feet = fromPos.Y - entitylib.character.HipHeight - 1
+		for step = 0.5, dist, 1 do
+			local at = fromPos + flat.Unit * step
+			for _, off in {-1.1, 1.1} do
+				local x, z = at.X + side.X * off, at.Z + side.Z * off
+				if solid(toCell(Vector3.new(x, feet + 1, z))) > 0 or solid(toCell(Vector3.new(x, feet + 4, z))) > 0 then
+					return false
+				end
+			end
+		end
+		return true
+	end
+
+	-- The block we stand on
+	local function myCell(root)
+		return toCell(root.Position - Vector3.new(0, entitylib.character.HipHeight + 1.5, 0))
+	end
+
+	-- Finds the cheapest way to a spot. It can walk, jump up, drop down, jump gaps, bridge, stair up and dig.
+	-- Bridging and digging cost more, so it takes real ground and shortcuts whenever they are quicker
+	local function findPath(start, goal, reach, blocks)
+		local heap, heapSize = {}, 0
+		local cost, parent, how, used, cells, closed = {}, {}, {}, {}, {}, {}
+
+		local function push(score, key)
+			heapSize += 1
+			local i = heapSize
+			heap[i] = {score, key}
+			while i > 1 do
+				local up = i // 2
+				if heap[up][1] <= heap[i][1] then break end
+				heap[up], heap[i] = heap[i], heap[up]
+				i = up
+			end
+		end
+
+		local function pop()
+			local top = heap[1]
+			heap[1] = heap[heapSize]
+			heap[heapSize] = nil
+			heapSize -= 1
+			local i = 1
+			while true do
+				local left, small = i * 2, i
+				if left <= heapSize and heap[left][1] < heap[small][1] then small = left end
+				if left + 1 <= heapSize and heap[left + 1][1] < heap[small][1] then small = left + 1 end
+				if small == i then break end
+				heap[small], heap[i] = heap[i], heap[small]
+				i = small
+			end
+			return top[2]
+		end
+
+		local function guess(cell)
+			local dx, dy, dz = math.abs(cell.X - goal.X), math.abs(cell.Y - goal.Y), math.abs(cell.Z - goal.Z)
+			return math.max(dx, dz) + math.min(dx, dz) * 0.41 + dy * 0.6
+		end
+
+		local startKey = keyOf(start)
+		cost[startKey], used[startKey], cells[startKey] = 0, 0, start
+		push(guess(start), startKey)
+		local best, bestGuess = startKey, guess(start)
+		local found
+		local looked = 0
+
+		while heapSize > 0 and looked < 9000 do
+			local key = pop()
+			if closed[key] then continue end
+			closed[key] = true
+			looked += 1
+			if looked % 300 == 0 then
+				task.wait()
+				if not AutoDuels.Enabled then return end
+			end
+			local cell = cells[key]
+			local left = guess(cell)
+			if left < bestGuess then
+				best, bestGuess = key, left
+			end
+			if (cell - goal).Magnitude <= reach then
+				found = key
+				break
+			end
+
+			local function try(to, price, kind, blocksUsed)
+				local toKey = keyOf(to)
+				if closed[toKey] or used[key] + (blocksUsed or 0) > blocks then return end
+				local total = cost[key] + price
+				if total < (cost[toKey] or math.huge) then
+					cost[toKey], parent[toKey], how[toKey], cells[toKey] = total, key, kind, to
+					used[toKey] = used[key] + (blocksUsed or 0)
+					push(total + guess(to) * 1.2, toKey)
+				end
+			end
+
+			local headroom = solid(cell + UP * 3) == 0
+			for _, side in SIDES do
+				local to = cell + side
+				local floor, feet, head = solid(to), solid(to + UP), solid(to + UP * 2)
+				if feet == 0 and head == 0 then
+					if floor > 0 then
+						try(to, 1, 'walk')
+					else
+						-- Drop down
+						local landed = false
+						for depth = 1, 6 do
+							if solid(to - UP * depth) > 0 then
+								try(to - UP * depth, 1 + depth * 0.4, 'drop')
+								landed = true
+								break
+							end
+						end
+						-- Jump a gap of one or two blocks
+						if headroom and solid(to + UP * 3) == 0 then
+							for gap = 2, 3 do
+								local far = cell + side * gap
+								if solid(far + UP) > 0 or solid(far + UP * 2) > 0 or solid(far + UP * 3) > 0 then break end
+								if solid(far) > 0 then
+									try(far, gap + 1.2, 'leap')
+									break
+								end
+							end
+						end
+						-- Bridge, or a stair going up
+						if not landed or goal.Y >= cell.Y then
+							try(to, 2.2, 'bridge', 1)
+						end
+						if headroom and goal.Y > cell.Y and solid(to + UP * 3) == 0 then
+							try(to + UP, 5, 'stair', 2)
+						end
+					end
+				elseif feet > 0 and head == 0 and headroom and solid(to + UP * 3) == 0 then
+					try(to + UP, 1.7, 'jump')
+				end
+				-- Dig through someone's blocks when going around is a lot longer
+				if floor > 0 and (feet == 1 or head == 1) and feet < 2 and head < 2 then
+					try(to, 1 + feet * 5 + head * 5, 'dig')
+				end
+			end
+			-- Cut corners on open ground
+			for _, a in {SIDES[1], SIDES[2]} do
+				for _, b in {SIDES[3], SIDES[4]} do
+					local to = cell + a + b
+					local open = true
+					for _, spot in {to, cell + a, cell + b} do
+						if solid(spot) == 0 or solid(spot + UP) > 0 or solid(spot + UP * 2) > 0 then
+							open = false
+							break
+						end
+					end
+					if open then
+						try(to, 1.41, 'walk')
+					end
+				end
+			end
+		end
+
+		local endKey = found or best
+		local list = {}
+		local key = endKey
+		while key and key ~= startKey do
+			table.insert(list, 1, {cell = cells[key], kind = how[key]})
+			key = parent[key]
+		end
+		return list, found ~= nil, used[endKey]
+	end
+
+	local function setHold(item, time)
+		if not item or not item.tool then return false end
+		if holding ~= item.tool and os.clock() < holdUntil then
+			return store.hand and store.hand.tool == item.tool
+		end
+		holding = item.tool
+		holdUntil = os.clock() + (time or 0.25)
+		if store.hand and store.hand.tool == item.tool then return true end
+		local slot = getHotbar(item.tool)
+		if slot then
+			if store.inventory.hotbarSlot ~= slot then
+				bedwars.Store:dispatch({
+					type = 'InventorySelectHotbarSlot',
+					slot = slot
+				})
+			end
+		else
+			switchItem(item.tool, 0)
+		end
+		return true
+	end
+
+	local function getBlock()
+		local wool = getWool()
+		if wool then return getItem(wool) end
+		for _, item in store.inventory.inventory.items do
+			local meta = bedwars.ItemMeta[item.itemType]
+			if meta and meta.block and not item.itemType:find('tnt') and not item.itemType:find('chest') then
+				return item
+			end
+		end
+	end
+
+	local function countBlocks()
+		local item = getBlock()
+		return item and item.amount or 0
+	end
+
+	-- Places like a player: next to another block, in reach, and not faster than the slider
+	local function place(cell)
+		solidCache[keyOf(cell)] = nil
+		if solid(cell) > 0 then return true end
+		if os.clock() < nextPlace then return false end
+		local root = entitylib.character.RootPart
+		if (cell * 3 - root.Position).Magnitude > 16 then return false end
+		local touching = false
+		for _, side in {SIDES[1], SIDES[2], SIDES[3], SIDES[4], UP, -UP} do
+			solidCache[keyOf(cell + side)] = nil
+			if solid(cell + side) > 0 then
+				touching = true
+				break
+			end
+		end
+		local item = getBlock()
+		if not touching or not item then return false end
+		if not setHold(item, 0.35) then return false end
+		nextPlace = os.clock() + (1 / PlaceSpeed.Value) * (0.85 + math.random() * 0.3)
+		task.spawn(bedwars.placeBlock, cell * 3, item.itemType)
+		solidCache[keyOf(cell)] = nil
+		return solid(cell) > 0
+	end
+
+	local function stopMoving()
+		if entitylib.isAlive then
+			entitylib.character.Humanoid:MoveTo(entitylib.character.RootPart.Position)
+		end
+	end
+
+	local function jump(humanoid)
+		if humanoid.FloorMaterial ~= Enum.Material.Air then
+			humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end
+
+	local function standPos(cell, root)
+		return Vector3.new(cell.X * 3, cell.Y * 3 + 1.5 + entitylib.character.HipHeight + 1, cell.Z * 3)
+	end
+
+	-- Walks the found path. Returns true once we are there
+	local function goTo(humanoid, root, goalPos, reach)
+		local goal = toCell(goalPos)
+		local here = myCell(root)
+		if (here - goal).Magnitude <= reach then
+			path = nil
+			stopMoving()
+			return true
+		end
+
+		local moved = not pathGoal or (pathGoal - goal).Magnitude > 2
+		if not planning and os.clock() >= nextPlan and (not path or moved or os.clock() - stuckAt > 1.2 or not path.full or pathIndex > #path) then
+			planning = true
+			nextPlan = os.clock() + 0.6
+			stuckAt = os.clock()
+			pathId += 1
+			local id = pathId
+			task.spawn(function()
+				table.clear(solidCache)
+				local ok, list, full, need = pcall(findPath, here, goal, reach, countBlocks())
+				planning = false
+				if ok and list and id == pathId then
+					path, pathIndex, pathGoal = list, 1, goal
+					path.full = full
+				elseif not ok then
+					warn('[AutoDuels] '..tostring(list))
+				end
+			end)
+		end
+		if not path or not path[pathIndex] then return false end
+
+		-- Skip spots we already passed
+		for i = math.min(#path, pathIndex + 4), pathIndex, -1 do
+			local cell = path[i].cell
+			if math.abs(cell.X * 3 - root.Position.X) < 1.4 and math.abs(cell.Z * 3 - root.Position.Z) < 1.4 and math.abs(cell.Y - here.Y) <= 1
+				and not (path[i + 1] and path[i + 1].kind == 'leap' and humanoid.FloorMaterial == Enum.Material.Air) then
+				pathIndex = i + 1
+				break
+			end
+		end
+		local step = path[pathIndex]
+		if not step then return false end
+
+		if not stuckPos or (root.Position - stuckPos).Magnitude > 1.5 then
+			stuckPos, stuckAt, movedAt = root.Position, os.clock(), os.clock()
+		elseif os.clock() - movedAt > 4 then
+			-- Nothing worked for a while: shake loose and look again
+			if os.clock() - movedAt > 4.6 then
+				movedAt = os.clock()
+				path = nil
+				return false
+			end
+			for _, side in SIDES do
+				local spot = root.Position + side * 3
+				if lineSafe(root.Position, spot) and lineClear(root.Position, spot) then
+					humanoid:MoveTo(spot)
+					break
+				end
+			end
+			jump(humanoid)
+			return false
+		end
+
+		local target = standPos(step.cell, root)
+		local flat = Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z)
+		-- Line up with the middle of our block first when a corner is in the way, or before a jump over a gap
+		local middle = Vector3.new(here.X * 3, root.Position.Y, here.Z * 3)
+		local offset = Vector3.new(middle.X - root.Position.X, 0, middle.Z - root.Position.Z)
+		if humanoid.FloorMaterial ~= Enum.Material.Air and solid(here) > 0 then
+			local sideways = math.abs(flat.X) > math.abs(flat.Z) and math.abs(offset.Z) or math.abs(offset.X)
+			if (step.kind == 'leap' and sideways > 0.6) or (step.kind == 'walk' and offset.Magnitude > 0.5 and not lineClear(root.Position, target)) or (step.kind == 'jump' and sideways > 0.5) then
+				humanoid:MoveTo(middle)
+				return false
+			end
+		end
+		if step.kind == 'bridge' or step.kind == 'stair' then
+			local under = step.kind == 'stair' and step.cell - UP or step.cell
+			local ready = place(under)
+			if ready and step.kind == 'stair' then
+				ready = place(step.cell)
+			end
+			-- Lay the next one early so the bridge keeps moving
+			local after = path[pathIndex + 1]
+			if ready and after and after.kind == 'bridge' then
+				place(after.cell)
+			end
+			if ready then
+				humanoid:MoveTo(target)
+				if step.kind == 'stair' and flat.Magnitude < 4 then
+					jump(humanoid)
+				end
+			elseif flat.Magnitude > 2.4 then
+				-- Come up to the edge of the block we're on, never past it
+				humanoid:MoveTo(root.Position + flat.Unit * math.min(flat.Magnitude - 2.4, 1))
+			else
+				stopMoving()
+			end
+			return false
+		end
+
+		if step.kind == 'dig' then
+			for _, cell in {step.cell + UP * 2, step.cell + UP} do
+				solidCache[keyOf(cell)] = nil
+				if solid(cell) == 1 then
+					if os.clock() >= nextBreak then
+						nextBreak = os.clock() + 0.3
+						local block = getPlacedBlock(cell * 3)
+						if block then
+							task.spawn(bedwars.breakBlock, block, true, true, nil, true)
+						end
+					end
+					stopMoving()
+					stuckAt = os.clock()
+					return false
+				end
+			end
+		elseif step.kind == 'jump' and flat.Magnitude < 5 then
+			jump(humanoid)
+		elseif step.kind == 'leap' then
+			-- Only take off right at the edge, so the whole jump is used
+			if not groundAt(root.Position + flat.Unit * 1.6, 5) then
+				jump(humanoid)
+			end
+		elseif step.kind == 'walk' then
+			-- Head for the furthest spot we can reach in a straight line, so it doesn't walk in a zigzag
+			for i = math.min(#path, pathIndex + 6), pathIndex + 1, -1 do
+				local straight = true
+				for j = pathIndex, i do
+					if path[j].kind ~= 'walk' then
+						straight = false
+						break
+					end
+				end
+				if straight and lineSafe(root.Position, standPos(path[i].cell, root)) and lineClear(root.Position, standPos(path[i].cell, root)) then
+					target = standPos(path[i].cell, root)
+					break
+				end
+			end
+		end
+		humanoid:MoveTo(target)
+		return false
+	end
+
+	local function mapSpot(name)
+		local frames = workspace:FindFirstChild('MapCFrames')
+		local value = frames and frames:FindFirstChild(name)
+		return value and value.Value.Position
+	end
+
+	local function getTeams()
+		local mine = tostring(lplr:GetAttribute('Team') or 1)
+		return mine, mine == '1' and '2' or '1'
+	end
+
+	local function getBeds()
+		local mine = getTeams()
+		local own, theirs
+		for _, bed in collectionService:GetTagged('bed') do
+			if bed.Parent then
+				if bed:GetAttribute('Team'..mine..'NoBreak') then
+					own = bed
+				else
+					theirs = bed
+				end
+			end
+		end
+		return own, theirs
+	end
+
+	-- Beds can start with a shield nothing gets through. Seconds left on it
+	local function shieldLeft(bed)
+		return math.max((bed:GetAttribute('BedShieldEndTime') or 0) - workspace:GetServerTimeNow(), 0)
+	end
+
+	local function posOf(bed)
+		return bed:IsA('Model') and bed:GetPivot().Position or bed.Position
+	end
+
+	local function armorOf(armor)
+		local total = 0
+		for _, item in armor or {} do
+			local meta = type(item) == 'table' and bedwars.ItemMeta[item.itemType]
+			if meta and meta.armor then
+				total += meta.armor.damageReductionMultiplier or 0
+			end
+		end
+		return math.clamp(total, 0, 0.85)
+	end
+
+	local function damageOf(items)
+		local best = 10
+		for _, item in items or {} do
+			local meta = bedwars.ItemMeta[item.itemType]
+			if meta and meta.sword and (meta.sword.damage or 0) > best then
+				best = meta.sword.damage
+			end
+		end
+		return best
+	end
+
+	-- Where everyone is and how a fight with them would go (above 1 = we win)
+	local function scan(root)
+		table.clear(enemies)
+		local mine = store.inventory.inventory
+		local myDamage = damageOf(mine.items)
+		local myHealth = entitylib.character.Humanoid.Health / (1 - armorOf(mine.armor))
+		for _, ent in entitylib.List do
+			if ent.Player and ent.Targetable and ent.RootPart and (ent.Health or 0) > 0 then
+				local inv = store.inventories[ent.Player] or {items = {}, armor = {}}
+				local health = ent.Health / (1 - armorOf(inv.armor))
+				local damage = damageOf(inv.items)
+				table.insert(enemies, {
+					ent = ent,
+					pos = ent.RootPart.Position,
+					vel = ent.RootPart.AssemblyLinearVelocity,
+					dist = (ent.RootPart.Position - root.Position).Magnitude,
+					health = ent.Health,
+					damage = damage,
+					win = (myDamage / math.max(health, 1)) / (damage / math.max(myHealth, 1))
+				})
+			end
+		end
+		table.sort(enemies, function(a, b)
+			return a.dist < b.dist
+		end)
+	end
+
+	local function countNear(pos, range)
+		local count = 0
+		for _, enemy in enemies do
+			if (enemy.pos - pos).Magnitude < range then
+				count += 1
+			end
+		end
+		return count
+	end
+
+	-- What covers their bed: which tool cuts it fastest and about how long it takes
+	local function studyBed(bed)
+		local center = toCell(posOf(bed))
+		local kinds, total = {}, 0
+		local open = false
+		for x = -2, 2 do
+			for y = 0, 2 do
+				for z = -2, 2 do
+					local cell = center + Vector3.new(x, y, z)
+					local block = bedwars.BlockController:getStore():getBlockAt(cell)
+					if block and block.Name ~= 'bed' and not block:GetAttribute('NoBreak') then
+						local meta = bedwars.ItemMeta[block.Name]
+						local kind = meta and meta.block and meta.block.breakType
+						if kind then
+							kinds[kind] = (kinds[kind] or 0) + 1
+							total += 1
+						end
+					elseif not block and y == 1 and x == 0 and z == 0 then
+						open = true
+					end
+				end
+			end
+		end
+		local best, most = nil, 0
+		for kind, amount in kinds do
+			if amount > most then
+				best, most = kind, amount
+			end
+		end
+		return best, open and 1.5 or 3 + math.min(total / 12, 4)
+	end
+
+	local function currency(name)
+		local item = getItem(name)
+		return item and item.amount or 0
+	end
+
+	-- What to get next, most important first. The first ones are needed before we rush
+	local function shoppingList()
+		local list = {}
+		local items = store.inventory.inventory.items
+		local want = math.clamp(bridgeNeed + 10, 16, 64)
+		if countBlocks() < want then
+			table.insert(list, {item = 'wool_white', need = true})
+		end
+
+		local held = store.tools.sword and store.tools.sword.itemType or 'wood_sword'
+		local ladder = table.find(DAOS, held) and DAOS or SWORDS
+		local tier = table.find(ladder, held)
+		if tier and ladder[tier + 1] then
+			table.insert(list, {item = ladder[tier + 1], need = tier < 2})
+		end
+
+		local chest = store.inventory.inventory.armor[2]
+		local armor = type(chest) == 'table' and table.find(ARMORS, chest.itemType) or 0
+		if ARMORS[armor + 1] then
+			table.insert(list, {item = ARMORS[armor + 1], need = armor < 1})
+		end
+
+		local _, bed = getBeds()
+		local kind = bed and studyBed(bed)
+		local tool = kind and BREAK_TOOLS[kind]
+		if tool and not store.tools[kind] and not getItem(tool, items) then
+			table.insert(list, {item = tool, need = true})
+		end
+		return list
+	end
+
+	local function nearShop(root)
+		local best, bestDist
+		for _, shop in store.shop do
+			if shop.Shop and shop.RootPart then
+				local dist = (shop.RootPart.Position - root.Position).Magnitude
+				if not bestDist or dist < bestDist then
+					best, bestDist = shop, dist
+				end
+			end
+		end
+		return best, bestDist
+	end
+
+	local function canPay(name)
+		local ok, item = pcall(bedwars.Shop.getShopItem, name, lplr)
+		if not ok or not item or item.disabled or item.lockedByForge or not item.price then return nil end
+		if item.ignoredByKit and table.find(item.ignoredByKit, store.equippedKit or '') then return nil end
+		return currency(item.currency) >= item.price, item
+	end
+
+	local function buy(shop, item)
+		nextBuy = os.clock() + 0.35 + math.random() * 0.2
+		task.spawn(function()
+			pcall(function()
+				bedwars.Client:Get('BedwarsPurchaseItem'):CallServerAsync({
+					shopItem = item,
+					shopId = shop.Id
+				}):andThen(function(bought)
+					if bought then
+						bedwars.Store:dispatch({
+							type = 'BedwarsAddItemPurchased',
+							itemType = item.itemType
+						})
+						bedwars.BedwarsShopController.alreadyPurchasedMap[item.itemType] = true
+					end
+				end)
+			end)
+		end)
+	end
+
+	-- Get resources and shop. Returns true when we have what we need
+	local function prepare(humanoid, root)
+		local mine = getTeams()
+		local list = shoppingList()
+		local ready, target = true, nil
+		for _, entry in list do
+			local pay, item = canPay(entry.item)
+			if pay == nil then continue end
+			if entry.need then
+				ready = false
+			end
+			if pay and not target then
+				target = item
+			end
+			-- Save up for what we need instead of spending it on extras
+			if entry.need and not pay then break end
+		end
+
+		local shop, dist = nearShop(root)
+		if target and shop then
+			if dist < 16 then
+				if os.clock() >= nextBuy then
+					state = 'Buying '..target.itemType
+					buy(shop, target)
+				end
+			else
+				state = 'Going to shop'
+				goTo(humanoid, root, shop.RootPart.Position - Vector3.new(0, 4, 0), 3)
+			end
+			return false
+		end
+		if ready then return true end
+
+		state = 'Getting resources'
+		local generator = mapSpot(mine..'_generator') or mapSpot(mine..'_spawn')
+		if generator then
+			goTo(humanoid, root, generator - Vector3.new(0, 1.5, 0), 1.8)
+		end
+		return false
+	end
+
+	-- One layer of blocks around our bed. Returns true when it's covered or we can't
+	local function coverBed(humanoid, root, bed)
+		-- Don't stand there forever over one spot it can't reach
+		coverStart = coverStart or os.clock()
+		if countBlocks() < 4 or os.clock() - coverStart > 8 then return true end
+		local center = toCell(posOf(bed))
+		local handler = bedwars.BlockController:getHandlerRegistry():getHandler(bed.Name)
+		local parts = handler and handler:getContainedPositions(bed) or {center}
+		local missing, missingDist
+		for _, part in parts do
+			for _, side in {SIDES[1], SIDES[2], SIDES[3], SIDES[4], UP} do
+				local cell = part + side
+				if not bedwars.BlockController:getStore():getBlockAt(cell) then
+					solidCache[keyOf(cell)] = nil
+					if solid(cell) == 0 then
+						local dist = (cell * 3 - root.Position).Magnitude
+						if dist > 3.5 and (not missingDist or dist < missingDist) then
+							missing, missingDist = cell, dist
+						end
+					end
+				end
+			end
+		end
+		if not missing then return true end
+		state = 'Covering bed'
+		if missingDist > 15.5 then
+			goTo(humanoid, root, posOf(bed) - Vector3.new(0, 3, 0), 3)
+		else
+			stopMoving()
+			place(missing)
+		end
+		return false
+	end
+
+	-- Two blocks behind us on a bridge, so someone chasing has to stop
+	local function wallBehind(root, moveDir)
+		if not WallBehind.Enabled or countBlocks() < bridgeNeed * 0.5 + 4 then return end
+		for _, enemy in enemies do
+			local away = enemy.pos - root.Position
+			if enemy.dist > 7 and enemy.dist < 22 and away.Magnitude > 0 and away.Unit:Dot(moveDir) < -0.6 then
+				local back = math.abs(moveDir.X) > math.abs(moveDir.Z) and Vector3.new(-math.sign(moveDir.X), 0, 0) or Vector3.new(0, 0, -math.sign(moveDir.Z))
+				local spot = myCell(root) + back * 2 + UP
+				if solid(spot - UP) > 0 then
+					if place(spot) then
+						place(spot + UP)
+					end
+				end
+				return
+			end
+		end
+	end
+
+	local function useAbilities(root, enemy, healthPart)
+		if not UseKit.Enabled or os.clock() < nextAbility then return end
+		nextAbility = os.clock() + 0.8 + math.random() * 0.6
+		pcall(function()
+			for id in bedwars.AbilityController:getEnabledAbilities() do
+				local name = tostring(id):lower()
+				-- These take you out of the fight or need a menu
+				if name:find('recall') or name:find('mount') or name:find('emote') then continue end
+				local heal = name:find('heal') ~= nil
+				local close = enemy and enemy.dist < 16
+				if (heal and healthPart < 0.6 or not heal and close) and bedwars.AbilityController:canUseAbility(id, {disableBlockedAbilityAlert = true}) then
+					bedwars.AbilityController:useAbility(id)
+					return
+				end
+			end
+		end)
+	end
+
+	local function swing()
+		if os.clock() < nextSwing then return end
+		nextSwing = os.clock() + 1 / (8 + math.random() * 3)
+		pcall(function()
+			bedwars.SwordController:swingSwordAtMouse()
+		end)
+	end
+
+	-- Chase, strafe around them and never step off an edge
+	local function fight(humanoid, root, enemy)
+		state = 'Fighting '..enemy.ent.Player.Name
+		local sword = getSword()
+		if sword then
+			setHold(sword, 0.4)
+		end
+		local aim = enemy.pos + Vector3.new(enemy.vel.X, 0, enemy.vel.Z) * 0.2
+		local flat = Vector3.new(aim.X - root.Position.X, 0, aim.Z - root.Position.Z)
+		local dist = flat.Magnitude
+		if enemy.dist < 15 then
+			swing()
+		end
+		if dist > 9 or math.abs(enemy.pos.Y - root.Position.Y) > 5 then
+			if lineSafe(root.Position, root.Position + (dist > 0.1 and flat.Unit or Vector3.xAxis) * math.min(dist, 9)) and math.abs(enemy.pos.Y - root.Position.Y) < 5 then
+				path = nil
+				humanoid:MoveTo(aim)
+				if dist < 13 then
+					jump(humanoid)
+				end
+			else
+				goTo(humanoid, root, enemy.pos - Vector3.new(0, 4, 0), 2)
+			end
+			return
+		end
+
+		path = nil
+		if os.clock() >= nextStrafe then
+			nextStrafe = os.clock() + 0.25 + math.random() * 0.5
+			strafeSide = math.random() < 0.7 and -strafeSide or strafeSide
+		end
+		local forward = dist > 0.1 and flat.Unit or Vector3.xAxis
+		local side = Vector3.new(-forward.Z, 0, forward.X)
+		for _, try in {side * strafeSide, side * -strafeSide, Vector3.zero} do
+			local spot = root.Position + forward * (dist - 5) + try * 4
+			if lineSafe(root.Position, spot) then
+				humanoid:MoveTo(spot)
+				return
+			end
+		end
+		humanoid:MoveTo(lastSafe or root.Position)
+	end
+
+	-- Falling with nothing below: put a block under us and head back
+	local function clutch(humanoid, root)
+		if humanoid.FloorMaterial ~= Enum.Material.Air or root.AssemblyLinearVelocity.Y > -12 or groundAt(root.Position, 24) then return false end
+		-- Still in the middle of a jump over a gap
+		if lastSafe and root.Position.Y > lastSafe.Y - 2 then return false end
+		state = 'Saving itself'
+		path = nil
+		-- Closest spot to land on that touches something, a bit further down the faster we fall
+		local under = myCell(root)
+		local spots = {}
+		for y = 0, 2 do
+			for x = -1, 1 do
+				for z = -1, 1 do
+					local cell = under + Vector3.new(x, -y, z)
+					local dx, dz = cell.X * 3 - root.Position.X, cell.Z * 3 - root.Position.Z
+					table.insert(spots, {cell = cell, dist = math.sqrt(dx * dx + dz * dz) + y})
+				end
+			end
+		end
+		table.sort(spots, function(a, b)
+			return a.dist < b.dist
+		end)
+		nextPlace = math.min(nextPlace, os.clock() + 0.05)
+		for _, spot in spots do
+			if solid(spot.cell) == 0 and place(spot.cell) then
+				humanoid:MoveTo(spot.cell * 3)
+				return true
+			end
+		end
+		if lastSafe then
+			humanoid:MoveTo(lastSafe)
+		end
+		return true
+	end
+
+	local function breakBed(humanoid, root, bed)
+		state = 'Breaking bed'
+		stopMoving()
+		local kind = studyBed(bed)
+		local tool = kind and store.tools[kind] or store.tools.stone or store.tools.wood or store.tools.wool
+		if tool then
+			setHold(tool, 0.5)
+		end
+		-- KingDraco does it when it's on. Without it, or with no tool in hand, break it ourselves
+		local draco = vape.Modules.KingDraco
+		if (not draco or not draco.Enabled or not tool) and os.clock() >= nextBreak then
+			nextBreak = os.clock() + 0.3
+			task.spawn(bedwars.breakBlock, bed, true, true, nil, true)
+		end
+	end
+
+	local function setModule(name, on)
+		local module = vape.Modules[name]
+		if module and module.Enabled ~= on then
+			pcall(function()
+				module:Toggle()
+			end)
+			return true
+		end
+		return false
+	end
+
+	local function startModules()
+		if not UseModules.Enabled then return end
+		for _, name in {'KillauraV2', 'KingDraco', 'Sprint'} do
+			if vape.Modules[name] and not vape.Modules[name].Enabled and setModule(name, true) then
+				enabledByUs[name] = true
+			end
+		end
+	end
+
+	local function releaseModules()
+		for name in enabledByUs do
+			setModule(name, false)
+		end
+		table.clear(enabledByUs)
+	end
+
+	local function joinQueue()
+		local current = bedwars.Store:getState()
+		if AutoDuels.Enabled and not current.Game.customMatch and current.Party.leader.userId == lplr.UserId and current.Party.queueState == 0 then
+			bedwars.QueueController:joinQueue(DUELS_QUEUE)
+		end
+	end
+
+	local function newLife()
+		path, pathGoal, holding = nil, nil, nil
+		pathId += 1
+		planning, rushing = false, false
+		lastSafe, stuckPos = nil, nil
+		movedAt = os.clock()
+		lastHealth = 100
+		prepStart, coverStart = os.clock(), nil
+	end
+
+	local function think()
+		local humanoid = entitylib.character.Humanoid
+		local root = entitylib.character.RootPart
+		local now = os.clock()
+		local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
+		if now >= nextScan then
+			nextScan = now + 0.2
+			refreshFilter()
+			scan(root)
+			if not bedwars.SprintController.sprinting then
+				pcall(function()
+					bedwars.SprintController:startSprinting()
+				end)
+			end
+		end
+		if grounded and groundAt(root.Position) then
+			lastSafe = root.Position
+		end
+		-- Jumping as you get hit means less knockback
+		if humanoid.Health < lastHealth - 1 and grounded and math.random() < 0.6 then
+			jump(humanoid)
+		end
+		lastHealth = humanoid.Health
+		if clutch(humanoid, root) then return end
+
+		local healthPart = humanoid.Health / math.max(humanoid.MaxHealth, 1)
+		local ownBed, theirBed = getBeds()
+		local mine, other = getTeams()
+		local enemy = enemies[1]
+		local home = mapSpot(mine..'_spawn') or lastSafe or root.Position
+		local bedPos = theirBed and posOf(theirBed)
+		local bedDist = bedPos and (bedPos - root.Position).Magnitude or math.huge
+		useAbilities(root, enemy, healthPart)
+
+		-- A person needs a moment to notice someone
+		if enemy and enemy.dist < 26 then
+			reactAt[enemy.ent.Player] = reactAt[enemy.ent.Player] or now + 0.15 + math.random() * 0.2
+		end
+		local noticed = enemy and enemy.dist < 26 and now >= (reactAt[enemy.ent.Player] or 0)
+		for plr in reactAt do
+			if not enemy or enemy.ent.Player ~= plr then
+				reactAt[plr] = nil
+			end
+		end
+
+		-- At their bed: stay on it only if it breaks before they can kill us
+		if bedPos and bedDist < 15 and shieldLeft(theirBed) <= 0 then
+			local _, breakTime = studyBed(theirBed)
+			local myHealth = humanoid.Health / (1 - armorOf(store.inventory.inventory.armor))
+			local alive = enemy and enemy.dist < 20 and myHealth / (enemy.damage * countNear(root.Position, 20)) * 0.35 or math.huge
+			if alive > breakTime then
+				breakBed(humanoid, root, theirBed)
+				return
+			end
+		end
+
+		-- Losing: go home, unless our bed is up and we'd respawn anyway
+		if noticed and healthPart * 100 < RetreatHP.Value and enemy.win < 1 and enemy.dist > 5 and not ownBed then
+			state = 'Backing off'
+			goTo(humanoid, root, home - Vector3.new(0, 4, 0), 2)
+			return
+		end
+
+		if noticed and (enemy.dist < 14 or enemy.win > 0.7) and (enemy.dist < 14 or lineSafe(root.Position, enemy.pos)) then
+			fight(humanoid, root, enemy)
+			return
+		end
+
+		-- Someone is at our bed and we're closer to it than to theirs
+		if ownBed then
+			local ownPos = posOf(ownBed)
+			local ownDist = (ownPos - root.Position).Magnitude
+			for _, raider in enemies do
+				if (raider.pos - ownPos).Magnitude < 25 and ownDist < bedDist then
+					fight(humanoid, root, raider)
+					state = 'Defending bed'
+					return
+				end
+			end
+		end
+
+		if not rushing then
+			local ready = prepare(humanoid, root)
+			local waited = now - prepStart
+			local blocks = countBlocks()
+			-- Their base being empty is worth going early for
+			local empty = theirBed and #enemies > 0 and countNear(bedPos, 40) == 0
+			if not ready and not (waited > MaxPrep.Value and blocks >= 12) and not (empty and blocks >= bridgeNeed + 4 and waited > 10) then return end
+			if ownBed and CoverBed.Enabled and waited < MaxPrep.Value + 15 and blocks > bridgeNeed + 4 and not coverBed(humanoid, root, ownBed) then return end
+			if theirBed and shieldLeft(theirBed) > 6 then
+				state = 'Waiting for their bed shield'
+				local generator = mapSpot(mine..'_generator')
+				if generator then
+					goTo(humanoid, root, generator - Vector3.new(0, 1.5, 0), 1.8)
+				end
+				return
+			end
+			rushing = true
+			path = nil
+		end
+
+		local goal = bedPos or (enemy and enemy.pos) or mapSpot(other..'_spawn')
+		if not goal then
+			state = 'Waiting'
+			stopMoving()
+			return
+		end
+		state = theirBed and 'Rushing bed' or 'Finishing them'
+		-- Ran out of blocks on the way with a gap left: go back for more
+		if path and path.full == false and countBlocks() < 2 and not planning then
+			rushing = false
+			prepStart = now
+			path = nil
+			return
+		end
+		local vel = root.AssemblyLinearVelocity
+		local flatVel = Vector3.new(vel.X, 0, vel.Z)
+		if flatVel.Magnitude > 4 then
+			wallBehind(root, flatVel.Unit)
+		end
+		goTo(humanoid, root, goal - Vector3.new(0, 3, 0), theirBed and 3.5 or 2)
+	end
+
+	-- How many blocks the way to their bed really needs
+	local function measureRoute()
+		task.spawn(function()
+			local mine, other = getTeams()
+			local from, to = mapSpot(mine..'_spawn'), mapSpot(other..'_bed') or mapSpot(other..'_spawn')
+			if not from or not to then return end
+			local start = toCell(from)
+			for depth = 0, 6 do
+				if solid(start - UP * depth) > 0 then
+					start -= UP * depth
+					break
+				end
+			end
+			local ok, _, full, need = pcall(findPath, start, toCell(to) - UP, 3.5, 200)
+			if ok and full then
+				bridgeNeed = need
+			end
+		end)
+	end
+
+	local function updateInfo()
+		if not infoGui then
+			infoGui = Instance.new('ScreenGui')
+			infoGui.Name = 'AutoDuelsInfo'
+			infoGui.ResetOnSpawn = false
+			infoLabel = Instance.new('TextLabel')
+			infoLabel.Size = UDim2.fromOffset(260, 44)
+			infoLabel.Position = UDim2.new(0, 10, 0.5, 0)
+			infoLabel.BackgroundTransparency = 0.5
+			infoLabel.BackgroundColor3 = Color3.new(0, 0, 0)
+			infoLabel.TextColor3 = Color3.new(1, 1, 1)
+			infoLabel.TextXAlignment = Enum.TextXAlignment.Left
+			infoLabel.Font = Enum.Font.GothamMedium
+			infoLabel.TextSize = 13
+			infoLabel.Parent = infoGui
+			infoGui.Parent = vape.gui
+			vape:Clean(infoGui)
+		end
+		infoGui.Enabled = AutoDuels.Enabled and ShowInfo.Enabled
+		local enemy = enemies[1]
+		infoLabel.Text = ' AutoDuels: '..state..'\n '..(enemy and string.format('%s, %d studs, odds %.1fx', enemy.ent.Player.Name, enemy.dist, enemy.win) or 'Nobody in sight')
+	end
+
+	AutoDuels = vape.Categories.Utility:CreateModule({
+		Name = 'AutoDuels',
+		Function = function(callback)
+			if callback then
+				newLife()
+				table.clear(enemies)
+				state = 'Waiting for the match'
+				startModules()
+				AutoDuels:Clean(lplr.CharacterAdded:Connect(newLife))
+				AutoDuels:Clean(vapeEvents.MatchEndEvent.Event:Connect(function()
+					stopMoving()
+					state = 'Match over'
+					if PlayAgain.Enabled then
+						task.delay(3 + math.random() * 2, joinQueue)
+					end
+				end))
+				if PlayAgain.Enabled and store.matchState == 2 then
+					task.delay(1, joinQueue)
+				end
+				local running = false
+				repeat
+					if store.matchState == 1 and entitylib.isAlive then
+						if not running then
+							running = true
+							prepStart = os.clock()
+							refreshFilter()
+							table.clear(solidCache)
+							measureRoute()
+						end
+						local ok, err = pcall(think)
+						if not ok then
+							warn('[AutoDuels] '..tostring(err))
+							task.wait(0.2)
+						end
+					end
+					updateInfo()
+					task.wait(0.03)
+				until not AutoDuels.Enabled
+			else
+				pathId += 1
+				stopMoving()
+				releaseModules()
+				if infoGui then
+					infoGui.Enabled = false
+				end
+			end
+		end,
+		Tooltip = 'Plays Duels for you: gets resources, shops, covers your bed, takes the fastest way over,\nbreaks their bed, finishes them and queues again.'
+	})
+	UseModules = AutoDuels:CreateToggle({
+		Name = 'Use other modules',
+		Default = true,
+		Tooltip = 'Turns on KillauraV2, KingDraco and Sprint while it runs, with your own settings'
+	})
+	UseKit = AutoDuels:CreateToggle({
+		Name = 'Use kit ability',
+		Default = true
+	})
+	CoverBed = AutoDuels:CreateToggle({
+		Name = 'Cover bed',
+		Default = true,
+		Tooltip = 'Puts a layer of blocks on your bed before rushing'
+	})
+	WallBehind = AutoDuels:CreateToggle({
+		Name = 'Block behind',
+		Default = true,
+		Tooltip = 'Blocks off anyone chasing you while you cross'
+	})
+	PlayAgain = AutoDuels:CreateToggle({
+		Name = 'Play again',
+		Default = true
+	})
+	ShowInfo = AutoDuels:CreateToggle({
+		Name = 'Show info',
+		Default = true
+	})
+	MaxPrep = AutoDuels:CreateSlider({
+		Name = 'Longest prep',
+		Min = 10,
+		Max = 120,
+		Default = 45,
+		Suffix = 's',
+		Tooltip = 'Rushes after this long even without everything it wanted'
+	})
+	RetreatHP = AutoDuels:CreateSlider({
+		Name = 'Retreat at HP',
+		Min = 0,
+		Max = 80,
+		Default = 30,
+		Suffix = '%',
+		Tooltip = 'Only backs off when your bed is gone'
+	})
+	PlaceSpeed = AutoDuels:CreateSlider({
+		Name = 'Blocks per second',
+		Min = 4,
+		Max = 14,
+		Default = 9
+	})
+end)
