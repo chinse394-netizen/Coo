@@ -28430,6 +28430,8 @@ run(function()
 				local predLast = 0
 				-- When the 2nd SwordHit event for the current hit goes out.
 				local secondAt = nil
+				-- And the 3rd one, a frame after that
+				local thirdAt = nil
 				-- The hit we are waiting to hear land
 				local pendingHit = nil
 				-- Targets we've heard a hit land on, so not hearing one means a miss
@@ -28485,6 +28487,8 @@ run(function()
 				local planGap = 17 / 60
 				-- Longest it lately took to hear about a hit after it landed
 				local hearLag = 0.12
+				-- Shortest time between two hits the server takes with the sword in hand
+				local minGap = 0.28
 				local tripAhead = 0.07
 				local delayStep = 0.002
 				local delayCount = 251
@@ -29126,8 +29130,17 @@ run(function()
 												freshHit = heard.Time
 											else
 												-- The time of a swing always gets here just before its damage does
-												if heard.Stamp > landedStamp then
-													freshHit = heard.Stamp
+												-- The first swing that came late enough is the one that did damage. The ones after it get
+												-- refused, but their times can get here before we hear the hit
+												local landed = heard.Stamp
+												for _, stamp in stamps do
+													if stamp < landed and stamp >= landedStamp + minGap - 0.002 and heard.Time - stamp < hearLag + 0.02 then
+														landed = stamp
+														break
+													end
+												end
+												if landed > landedStamp then
+													freshHit = landed
 													landedStamp = freshHit
 													hearLag = math.max(heard.Time - freshHit, hearLag * 0.97)
 												end
@@ -29161,8 +29174,8 @@ run(function()
 											local newest = stamps[#stamps]
 											if pendingHit.char ~= v.Character then
 												pendingHit = nil
-											elseif useStamps and not secondAt and newest and newest > pendingHit.sent and landedStamp > 0 and newest < landedStamp + planGap - tickLen * 0.5 then
-												-- The server says this swing came too early, so it did nothing. Swing again as soon as we can
+											elseif useStamps and not secondAt and newest and landedStamp > 0 and newest < landedStamp + minGap - 0.002 and (newest > pendingHit.due - tickLen * 0.5 or (newest > pendingHit.sent and serverNow > pendingHit.due + pingAhead + 0.03)) then
+												-- The server says even the last one of this swing came too early, so it did nothing. Swing again as soon as we can
 												pendingHit = nil
 												predLast = landedStamp
 												lastRefused = os.clock()
@@ -29195,6 +29208,12 @@ run(function()
 										-- Frame we want the hit stamped on (285 ms = 17 frames). Aim to arrive half a frame
 										-- before it, so the server handles it on exactly that frame and never a frame late.
 										local gapTicks = math.max(math.floor(hitGap / tickLen + 0.001), 1)
+										-- Measured from real fights: the server takes a hit 0.02s before the sword's own speed is up
+										-- (0.3s sword = 17 frames, frosty hammer = 20, or 18, 16 and 14 with its speed upgrades)
+										minGap = swordSpeed - 0.02
+										if kaBuiltIn() then
+											gapTicks = math.max(math.ceil(minGap / tickLen - 0.05), 1)
+										end
 										-- The server takes only 300 sword events a minute. A backup costs an extra event, so only
 										-- add one while there is room; without a backup, wait 18 frames (the server always takes that).
 										-- This keeps hitting at full speed in short fights and never runs into the limit in long ones.
@@ -29209,7 +29228,11 @@ run(function()
 										local stampAt = base + gapTicks * tickLen
 										local arriveAt = stampAt - tickLen * 0.5 
 										local canBackup = backupsLastMinute() < 75 and sentLastMinute() < 285
-										if canBackup then
+										-- With room for 3 swings the first goes a frame early, so one is on time even if your lag jumps
+										local canTriple = canBackup and useStamps and base > 0
+										if canTriple then
+											arriveAt -= tickLen
+										elseif canBackup then
 											-- The backup saves it if this one is too early, so lean a little early
 											arriveAt += useStamps and -0.003 or 0
 										else
@@ -29247,7 +29270,7 @@ run(function()
 										-- Backup event: arrives one frame after the 1st. If the 1st came in a hair early and
 										-- got rejected, this one lands on the next frame and still counts.
 										if secondAt and serverNow >= secondAt - ahead then
-											secondAt = nil
+											secondAt, thirdAt = thirdAt, nil
 											if sendHit() then
 												table.insert(hitSends, serverNow)
 												table.insert(backupTimes, os.clock())
@@ -29272,19 +29295,20 @@ run(function()
 											-- out everything past 300 a minute: about 215 real hits, which leaves 75 for backups
 											local backupAt = math.max(arriveAt, serverNow + ahead) + tickLen
 											secondAt = sent and base > 0 and canBackup and (earlyChance(stampAt - tickLen - serverNow) > 0.12 or useStamps) and backupAt or nil
+											thirdAt = secondAt and canTriple and backupAt + tickLen or nil
 											if sent then
 												table.insert(hitSends, serverNow)
 												if #hitSends > 8 then
 													table.remove(hitSends, 1)
 												end
 												logHit('S', serverNow)
-												pendingHit = {char = v.Character, due = backupAt, sent = serverNow}
+												pendingHit = {char = v.Character, due = thirdAt or backupAt, sent = serverNow}
 												store.attackReach = (delta.Magnitude * 100) // 1 / 100
 												store.attackReachUpdate = tick() + 1
 												else
 													-- Failed remote: retry on the next loop.
 													predLast = 0
-													secondAt = nil
+													secondAt, thirdAt = nil, nil
 												end
 											end
 											-- Fast hits: once both sword events for this hit are out, swap to a projectile, fire, swap back
@@ -29400,7 +29424,7 @@ run(function()
 
 					if #logLines > 0 and os.clock() - logAt > 2 then
 						if #logLines > 20 and writefile then
-							table.insert(logFights, string.format('%s fps %.0f ping %.0f trip %.4f spread %.4f exact %s used %s all %s fast %s range %.1f\n%s', os.date('%H:%M:%S'), 1 / frameDt, pingAhead * 2000, tripAhead, tripSpread, tostring(ExactTiming.Enabled), tostring(useStamps), tostring(stampsAll), tostring(FastHits.Enabled), AttackRange.Value, table.concat(logLines, ' ')))
+							table.insert(logFights, string.format('%s fps %.0f ping %.0f trip %.4f spread %.4f exact %s used %s all %s fast %s range %.1f sword %s gap %.4f\n%s', os.date('%H:%M:%S'), 1 / frameDt, pingAhead * 2000, tripAhead, tripSpread, tostring(ExactTiming.Enabled), tostring(useStamps), tostring(stampsAll), tostring(FastHits.Enabled), AttackRange.Value, lastTool and lastTool.Name or '?', planGap, table.concat(logLines, ' ')))
 							if #logFights > 8 then
 								table.remove(logFights, 1)
 							end
