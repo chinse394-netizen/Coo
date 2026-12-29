@@ -33495,6 +33495,10 @@ run(function()
 
 	-- Finds the cheapest way to a spot. It can walk, jump up, drop down, jump gaps, bridge, stair up and dig.
 	-- Bridging and digging cost more, so it takes real ground and shortcuts whenever they are quicker
+	-- Spots that got us stuck lately, so the next path goes around them
+	local avoid = {}
+	local linedUp
+
 	local function findPath(start, goal, reach, blocks)
 		local heap, heapSize = {}, 0
 		local cost, parent, how, used, cells, closed = {}, {}, {}, {}, {}, {}
@@ -33565,7 +33569,7 @@ run(function()
 			local function try(to, price, kind, blocksUsed)
 				local toKey = keyOf(to)
 				if closed[toKey] or used[key] + (blocksUsed or 0) > blocks then return end
-				local total = cost[key] + price
+				local total = cost[key] + price + ((avoid[toKey] or 0) > os.clock() and 12 or 0)
 				if total < (cost[toKey] or math.huge) then
 					cost[toKey], parent[toKey], how[toKey], cells[toKey] = total, key, kind, to
 					used[toKey] = used[key] + (blocksUsed or 0)
@@ -33744,7 +33748,7 @@ run(function()
 			return true
 		end
 
-		local moved = not pathGoal or (pathGoal - goal).Magnitude > 2
+		local moved = not pathGoal or (pathGoal - goal).Magnitude > math.max(2, (here - goal).Magnitude * 0.2)
 		if not planning and os.clock() >= nextPlan and (not path or moved or os.clock() - stuckAt > 1.2 or not path.full or pathIndex > #path) then
 			planning = true
 			nextPlan = os.clock() + 0.6
@@ -33779,22 +33783,27 @@ run(function()
 
 		if not stuckPos or (root.Position - stuckPos).Magnitude > 1.5 then
 			stuckPos, stuckAt, movedAt = root.Position, os.clock(), os.clock()
-		elseif os.clock() - movedAt > 4 then
-			-- Nothing worked for a while: shake loose and look again
-			if os.clock() - movedAt > 4.6 then
+		elseif os.clock() - movedAt > (step.kind == 'dig' and 6 or 1) then
+			-- Something is in the way: hop over it, then step aside, then go around
+			local waited = os.clock() - movedAt
+			if waited > 2.4 then
+				avoid[keyOf(step.cell)] = os.clock() + 20
 				movedAt = os.clock()
 				path = nil
 				return false
-			end
-			for _, side in SIDES do
-				local spot = root.Position + side * 3
-				if lineSafe(root.Position, spot) and lineClear(root.Position, spot) then
-					walkTo(humanoid, spot)
-					break
+			elseif waited > 1.7 then
+				for _, side in SIDES do
+					local spot = root.Position + side * 3
+					if lineSafe(root.Position, spot) and lineClear(root.Position, spot) then
+						walkTo(humanoid, spot)
+						break
+					end
 				end
+				jump(humanoid)
+				return false
+			elseif step.kind == 'walk' then
+				jump(humanoid)
 			end
-			jump(humanoid)
-			return false
 		end
 
 		local target = standPos(step.cell, root)
@@ -33804,7 +33813,11 @@ run(function()
 		local offset = Vector3.new(middle.X - root.Position.X, 0, middle.Z - root.Position.Z)
 		if humanoid.FloorMaterial ~= Enum.Material.Air and solid(here) > 0 then
 			local sideways = math.abs(flat.X) > math.abs(flat.Z) and math.abs(offset.Z) or math.abs(offset.X)
-			if (step.kind == 'leap' and sideways > 0.8) or (step.kind == 'walk' and offset.Magnitude > 0.8 and not lineClear(root.Position, target)) or (step.kind == 'jump' and sideways > 0.8) then
+			-- Only line up once per step, or it walks back and forth forever
+			local off = (step.kind == 'walk' and offset.Magnitude > 0.8 and not lineClear(root.Position, target)) or ((step.kind == 'jump' or step.kind == 'leap') and sideways > 0.8)
+			if not off then
+				linedUp = step
+			elseif linedUp ~= step or step.kind == 'leap' then
 				walkTo(humanoid, middle)
 				return false
 			end
@@ -34243,7 +34256,7 @@ run(function()
 		local forward = dist > 0.1 and flat.Unit or Vector3.xAxis
 		local side = Vector3.new(-forward.Z, 0, forward.X)
 		for _, try in {side * strafeSide, side * -strafeSide, Vector3.zero} do
-			local spot = root.Position + forward * (dist - 5) + try * 4
+			local spot = root.Position + forward * (dist - 7) + try * 4
 			if lineSafe(root.Position, spot) then
 				walkTo(humanoid, spot)
 				return
@@ -34347,6 +34360,8 @@ run(function()
 		prepStart, coverStart = os.clock(), nil
 	end
 
+	local holdStart
+
 	local function think()
 		local humanoid = entitylib.character.Humanoid
 		local root = entitylib.character.RootPart
@@ -34414,9 +34429,26 @@ run(function()
 			return
 		end
 
-		if noticed and (enemy.dist < 14 or enemy.win > 0.7) and (enemy.dist < 14 or lineSafe(root.Position, enemy.pos)) then
+		if noticed and (enemy.dist < 14 or lineSafe(root.Position, enemy.pos) and (enemy.dist < 20 or enemy.win > 0.7)) then
+			holdStart = nil
 			fight(humanoid, root, enemy)
 			return
+		end
+		-- A gap between us: keep the sword out and let them come. Building right now gets us killed
+		if noticed and enemy.dist < 20 and grounded and lastSafe then
+			holdStart = holdStart or now
+			if now - holdStart < 3 then
+				state = 'Holding ground'
+				local sword = getSword()
+				if sword then
+					setHold(sword, 0.4)
+				end
+				path = nil
+				stopMoving()
+				return
+			end
+		elseif not noticed then
+			holdStart = nil
 		end
 
 		-- Someone is at our bed and we're closer to it than to theirs
