@@ -33356,6 +33356,10 @@ run(function()
 	local BREAK_TOOLS = {wool = {'shears'}, wood = {'iron_axe', 'stone_axe', 'wood_axe'}, stone = {'iron_pickaxe', 'stone_pickaxe', 'wood_pickaxe'}}
 
 	local enabledByUs = {}
+	local wall
+	local nextWall = 0
+	local towerFrom
+	local towerTop
 	local guarded = 0
 	local leaping
 	local noBuild = false
@@ -33781,6 +33785,9 @@ run(function()
 		if os.clock() < nextPlace then return false end
 		local root = entitylib.character.RootPart
 		if (cell * 3 - root.Position).Magnitude > 16 then return false end
+		-- The game refuses blocks where we're standing
+		local feet = root.Position.Y - entitylib.character.HipHeight - 1
+		if math.abs(cell.X * 3 - root.Position.X) < 2.45 and math.abs(cell.Z * 3 - root.Position.Z) < 2.45 and cell.Y * 3 + 1.5 > feet + 0.35 and cell.Y * 3 - 1.5 < feet + 5 then return false end
 		local touching = false
 		for _, side in {SIDES[1], SIDES[2], SIDES[3], SIDES[4], UP, -UP} do
 			solidCache[keyOf(cell + side)] = nil
@@ -33826,6 +33833,61 @@ run(function()
 	end
 
 	-- Walks the found path. Returns true once we are there
+	-- How long until we come down to a height
+	local function airTime(speed, high)
+		local gravity = workspace.Gravity or 196.2
+		return (speed + math.sqrt(math.max(speed * speed + 2 * gravity * high, 0))) / gravity
+	end
+
+	-- Jump for a spot on the path. At full speed we fly over short gaps, so pick the spot we'd really land on
+	local function takeOff(humanoid, root)
+		if humanoid.FloorMaterial == Enum.Material.Air then return end
+		local first = path[pathIndex].cell
+		local vel = root.AssemblyLinearVelocity
+		local start = standPos(first, root)
+		local line = Vector3.new(start.X - root.Position.X, 0, start.Z - root.Position.Z)
+		local best, bestOff = pathIndex, math.huge
+		if line.Magnitude > 0.1 then
+			local dir = line.Unit
+			local lost = (dir * 20 - Vector3.new(vel.X, 0, vel.Z)).Magnitude
+			for i = pathIndex, math.min(#path, pathIndex + 4) do
+				local cell = path[i].cell
+				if solid(cell) == 0 or cell.Y > first.Y or cell.Y < first.Y - 2 or solid(cell + UP) > 0 or solid(cell + UP * 2) > 0 then break end
+				local to = Vector3.new(cell.X * 3 - root.Position.X, 0, cell.Z * 3 - root.Position.Z)
+				local along = to:Dot(dir)
+				local side = math.sqrt(math.max(to.Magnitude ^ 2 - along ^ 2, 0))
+				if side > 2.2 then break end
+				local time = airTime(50, root.Position.Y - standPos(cell, root).Y)
+				local reach = 20 * time - lost ^ 2 / 180
+				local off = math.abs(along - reach)
+				-- Never one that's further than we can jump
+				if i > pathIndex and along > reach + 0.8 then break end
+				if off < bestOff then
+					best, bestOff = i, off
+				end
+			end
+		end
+		pathIndex = best
+		leaping = {pos = standPos(path[best].cell, root), start = os.clock()}
+		jump(humanoid)
+	end
+
+	-- Steer in the air so we come down on the spot. Slow down instead of turning around
+	local function steer(humanoid, root)
+		local vel = root.AssemblyLinearVelocity
+		local time = airTime(vel.Y, root.Position.Y - leaping.pos.Y)
+		local to = Vector3.new(leaping.pos.X - root.Position.X, 0, leaping.pos.Z - root.Position.Z)
+		local moving = Vector3.new(vel.X, 0, vel.Z)
+		local short = to - moving * time
+		if short.Magnitude < 0.6 then
+			humanoid:MoveTo(root.Position + (moving.Magnitude > 1 and moving.Unit or to) * 5)
+		elseif moving.Magnitude > 2 and short:Dot(moving) < 0 and to:Dot(moving) > -0.5 * moving.Magnitude then
+			humanoid:MoveTo(root.Position)
+		else
+			humanoid:MoveTo(root.Position + short.Unit * 5)
+		end
+	end
+
 	local function goTo(humanoid, root, goalPos, reach)
 		local goal = toCell(goalPos)
 		local here = myCell(root)
@@ -33871,13 +33933,28 @@ run(function()
 		if not path or not path[pathIndex] then return false end
 
 		-- Skip spots we already passed
-		for i = math.min(#path, pathIndex + 4), pathIndex, -1 do
+		for i = math.min(#path, pathIndex + 8), pathIndex, -1 do
 			local cell = path[i].cell
-			if path[i].kind == 'pillar' and (here.Y < cell.Y or solid(cell) == 0) then continue end
+			-- Not passed if it isn't even built yet
+			if path[i].kind == 'pillar' and here.Y < cell.Y or solid(cell) == 0 then continue end
 			if math.abs(cell.X * 3 - root.Position.X) < 1.4 and math.abs(cell.Z * 3 - root.Position.Z) < 1.4 and math.abs(cell.Y - here.Y) <= 1
 				and not (path[i + 1] and path[i + 1].kind == 'leap' and humanoid.FloorMaterial == Enum.Material.Air) then
 				pathIndex = i + 1
 				break
+			end
+		end
+		-- We cut corners in a straight line, so also move on when a later spot is closer than this one
+		do
+			local function gapTo(i)
+				local cell = path[i].cell
+				return math.abs(cell.X * 3 - root.Position.X) + math.abs(cell.Z * 3 - root.Position.Z)
+			end
+			local best = path[pathIndex] and path[pathIndex].kind == 'walk' and gapTo(pathIndex)
+			for i = pathIndex + 1, math.min(#path, pathIndex + 7) do
+				if not best or path[i].kind ~= 'walk' or math.abs(path[i].cell.Y - here.Y) > 1 then break end
+				if gapTo(i) < best then
+					best, pathIndex = gapTo(i), i
+				end
 			end
 		end
 		local step = path[pathIndex]
@@ -33914,22 +33991,16 @@ run(function()
 		local middle = Vector3.new(here.X * 3, root.Position.Y, here.Z * 3)
 		local offset = Vector3.new(middle.X - root.Position.X, 0, middle.Z - root.Position.Z)
 		if humanoid.FloorMaterial ~= Enum.Material.Air and solid(here) > 0 then
-			local sideways = math.abs(flat.X) > math.abs(flat.Z) and math.abs(offset.Z) or math.abs(offset.X)
-			if math.min(math.abs(flat.X), math.abs(flat.Z)) > 1.6 then
-				sideways = offset.Magnitude * 0.7
-			end
-			-- Only line up once per step, or it walks back and forth forever
-			local off = (step.kind == 'walk' and offset.Magnitude > 0.8 and not lineClear(root.Position, target)) or ((step.kind == 'jump' or step.kind == 'leap') and sideways > 0.8)
+			local ahead = Vector3.new(math.sign(math.round(flat.X / 3)), 0, math.sign(math.round(flat.Z / 3)))
+			ahead = ahead.Magnitude > 0 and ahead.Unit or Vector3.xAxis
+			-- How far we are off the line through the middle
+			local sideways = math.abs(offset.X * ahead.Z - offset.Z * ahead.X)
+			local off = (step.kind == 'walk' and offset.Magnitude > 0.8 and not lineClear(root.Position, target)) or (step.kind == 'jump' and sideways > 0.8 and not lineClear(root.Position + Vector3.new(0, 3, 0), target))
 			if not off then
 				linedUp = step
-			elseif linedUp ~= step or step.kind == 'leap' then
-				-- Go to the middle of the edge we leave from, so lining up doesn't mean walking back
-				local ahead = Vector3.new(math.sign(math.round(flat.X / 3)), 0, math.sign(math.round(flat.Z / 3)))
-				if step.kind ~= 'walk' and sideways < 1.4 then
-					walkTo(humanoid, middle + ahead * 1.2)
-				else
-					walkTo(humanoid, middle)
-				end
+			elseif linedUp ~= step then
+				-- Steer to the line while still going forward
+				walkTo(humanoid, step.kind == 'walk' and middle or middle + ahead * 1.2)
 				return false
 			end
 		end
@@ -33942,8 +34013,9 @@ run(function()
 				jump(humanoid)
 			end
 			-- Our feet are above the new block's top, so it fits under us
-			if root.Position.Y > target.Y - 0.6 then
-				place(step.cell)
+			for i = pathIndex, math.min(#path, pathIndex + 1) do
+				local up = path[i]
+				if up.kind ~= 'pillar' or root.Position.Y < up.cell.Y * 3 + 1.5 + entitylib.character.HipHeight + 1 - 0.3 or not place(up.cell) then break end
 			end
 			return false
 		end
@@ -33952,21 +34024,37 @@ run(function()
 			local ready = place(under)
 			if ready and step.kind == 'stair' then
 				ready = place(step.cell)
+				if not ready and flat.Magnitude < 3.2 and root.Position.Y < target.Y - 0.3 then
+					-- Too close to put it in front of us, so jump and put it under us
+					jump(humanoid)
+					stopMoving()
+					return false
+				end
 			end
 			-- Lay the next one early so the bridge keeps moving
 			for i = pathIndex + 1, pathIndex + 3 do
 				local after = path[i]
-				if not ready or not after or after.kind ~= 'bridge' or not place(after.cell) then break end
+				if not ready or not after then break end
+				if after.kind == 'bridge' then
+					if not place(after.cell) then break end
+				elseif after.kind == 'stair' then
+					if not place(after.cell - UP) or not place(after.cell) then break end
+				else
+					break
+				end
 			end
 			if ready then
 				walkTo(humanoid, target)
 				if step.kind == 'stair' and flat.Magnitude < 4 then
-					jump(humanoid)
+					takeOff(humanoid, root)
+					if humanoid.FloorMaterial == Enum.Material.Air and not leaping then
+						leaping = {pos = target, start = os.clock()}
+					end
 				end
 			elseif flat.Magnitude > 2.4 then
 				-- Come up to the edge of the block we're on, never past it
 				walkTo(humanoid, root.Position + flat.Unit * (flat.Magnitude - 2.4))
-			else
+			elseif humanoid.FloorMaterial ~= Enum.Material.Air then
 				stopMoving()
 			end
 			return false
@@ -33989,12 +34077,30 @@ run(function()
 				end
 			end
 		elseif step.kind == 'jump' and flat.Magnitude < 5 then
-			jump(humanoid)
+			takeOff(humanoid, root)
 		elseif step.kind == 'leap' then
 			-- Only take off right at the edge, so the whole jump is used
 			if not groundAt(root.Position + flat.Unit * 1.6, 5) and humanoid.FloorMaterial ~= Enum.Material.Air then
-				jump(humanoid)
-				leaping = {pos = target, start = os.clock()}
+				-- Fast enough to make it? If not, put a block down instead of falling short
+				local vel = root.AssemblyLinearVelocity
+				local lost = (flat.Unit * 20 - Vector3.new(vel.X, 0, vel.Z)).Magnitude
+				local gravity = workspace.Gravity or 196.2
+				local rise = root.Position.Y - target.Y
+				local air = (50 + math.sqrt(math.max(2500 + 2 * gravity * rise, 0))) / gravity
+				if 20 * air - lost ^ 2 / 180 < flat.Magnitude - 0.7 then
+					local ahead = math.abs(flat.X) >= math.abs(flat.Z) and Vector3.new(math.sign(flat.X), 0, 0) or Vector3.new(0, 0, math.sign(flat.Z))
+					if place(here + ahead) then
+						path = nil
+						nextPlan = 0
+						walkTo(humanoid, (here + ahead) * 3)
+						return false
+					elseif countBlocks() > 0 then
+						stopMoving()
+						return false
+					end
+				end
+				takeOff(humanoid, root)
+				return false
 			end
 		elseif step.kind == 'drop' and flat.Magnitude < 3.6 then
 			-- Stepping down on purpose isn't falling
@@ -34476,21 +34582,75 @@ run(function()
 		return false
 	end
 
-	-- Two blocks behind us on a bridge, so someone chasing has to stop
+	-- Walls behind us while we keep running: two high, and three wide where there's ground for it.
+	-- The spots are picked once, so it can finish the wall while we're already further away
 	local function wallBehind(root, moveDir, always)
-		if not WallBehind.Enabled or countBlocks() < (always and 3 or bridgeNeed * 0.5 + 4) then return end
-		for _, enemy in enemies do
-			local away = enemy.pos - root.Position
-			if enemy.dist > 7 and enemy.dist < 22 and away.Magnitude > 0 and away.Unit:Dot(moveDir) < -0.6 then
-				local back = math.abs(moveDir.X) > math.abs(moveDir.Z) and Vector3.new(-math.sign(moveDir.X), 0, 0) or Vector3.new(0, 0, -math.sign(moveDir.Z))
-				local spot = myCell(root) + back * 2 + UP
-				if solid(spot - UP) > 0 then
-					if place(spot) then
-						place(spot + UP)
+		if not WallBehind.Enabled or countBlocks() < (always and 3 or bridgeNeed * 0.5 + 4) then
+			wall = nil
+			return
+		end
+		if not wall and os.clock() >= nextWall and moveDir.Magnitude > 0.1 then
+			for _, enemy in enemies do
+				local away = enemy.pos - root.Position
+				local flat = Vector3.new(away.X, 0, away.Z)
+				if enemy.dist > 5 and enemy.dist < 30 and flat.Magnitude > 0 and flat.Unit:Dot(moveDir) < -0.4 then
+					local back = math.abs(moveDir.X) > math.abs(moveDir.Z) and Vector3.new(-math.sign(moveDir.X), 0, 0) or Vector3.new(0, 0, -math.sign(moveDir.Z))
+					local side = Vector3.new(back.Z, 0, back.X)
+					local base = myCell(root)
+					for depth = 0, 2 do
+						if solid(base - UP * depth) > 0 then
+							base -= UP * depth
+							break
+						end
 					end
+					base += back
+					wall = {start = os.clock()}
+					for _, off in {Vector3.zero, side, -side} do
+						local foot = base + off
+						if solid(foot) > 0 then
+							for up = 1, always and 3 or 2 do
+								if up < 3 or off == Vector3.zero then
+									table.insert(wall, foot + UP * up)
+								end
+							end
+						end
+					end
+					break
 				end
-				return
 			end
+		end
+		if wall then
+			while wall[1] and (solid(wall[1]) > 0 or place(wall[1])) do
+				table.remove(wall, 1)
+			end
+			if not wall[1] or os.clock() - wall.start > 0.8 then
+				wall = nil
+				nextWall = os.clock() + (always and 0.15 or 0.6)
+			end
+		end
+	end
+
+	-- Straight up out of reach: jump and put blocks under us
+	local function towerUp(humanoid, root)
+		local item = getBlock()
+		if not item then return end
+		setHold(item, 0.4)
+		local here = myCell(root)
+		local middle = Vector3.new(here.X * 3, root.Position.Y, here.Z * 3)
+		if (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(middle.X, 0, middle.Z)).Magnitude > 0.7 then
+			walkTo(humanoid, middle)
+		else
+			stopMoving()
+		end
+		jump(humanoid)
+		local under = here
+		for _ = 1, 4 do
+			if solid(under) > 0 then break end
+			under -= UP
+		end
+		for up = 1, 2 do
+			if solid(under + UP * up) > 0 then continue end
+			if not place(under + UP * up) then break end
 		end
 	end
 
@@ -34518,6 +34678,14 @@ run(function()
 		pcall(function()
 			bedwars.SwordController:swingSwordAtMouse()
 		end)
+	end
+
+	local function closestEnemy()
+		local best = math.huge
+		for _, enemy in enemies do
+			best = math.min(best, (enemy.ent.RootPart and enemy.ent.RootPart.Parent and enemy.ent.RootPart.Position - entitylib.character.RootPart.Position or Vector3.new(999, 0, 0)).Magnitude)
+		end
+		return best
 	end
 
 	-- Where they will be when we get there, so we cut them off instead of following
@@ -34578,9 +34746,8 @@ run(function()
 
 	-- Falling with nothing below: put a block under us and head back
 	local function clutch(humanoid, root)
-		if humanoid.FloorMaterial ~= Enum.Material.Air or root.AssemblyLinearVelocity.Y > -12 or groundAt(root.Position, 24) then return false end
-		-- Still in the middle of a jump over a gap
-		if lastSafe and root.Position.Y > lastSafe.Y - 1 then return false end
+		if humanoid.FloorMaterial ~= Enum.Material.Air or root.AssemblyLinearVelocity.Y > 12 or groundAt(root.Position, 24) then return false end
+		-- Knocked off: put a block down right away, while our feet are still above the edge
 		state = 'Saving itself'
 		path = nil
 		-- Never let the sword stay in hand here, we need blocks right now
@@ -34722,11 +34889,13 @@ run(function()
 		runUntil, ignoreUntil = 0, 0
 		nextMeasure = os.clock() + 1
 		leaping, noBuild = nil, false
+		wall, towerFrom = nil, nil
 		prepStart, coverStart = os.clock(), nil
 		ironAt = os.clock()
 	end
 
 	local holdStart
+	local lastFight = 0
 	local nextUpgrade = 0
 	local nextLoot = 0
 	local wasOver = false
@@ -34836,12 +35005,21 @@ run(function()
 			local speed, high = root.AssemblyLinearVelocity.Y, root.Position.Y - leaping.pos.Y
 			local gravity = workspace.Gravity or 196.2
 			local air = (speed + math.sqrt(math.max(speed * speed + 2 * gravity * high, 0))) / gravity
-			local left = Vector3.new(leaping.pos.X - root.Position.X, 0, leaping.pos.Z - root.Position.Z).Magnitude - 1.8
-			if grounded and now - leaping.start > 0.12 or now - leaping.start > 1.2 or root.Position.Y < leaping.pos.Y - 2 or now - leaping.start > 0.1 and left > air * 20 + 1 then
+			-- Where we land if we keep steering at it, compared to where we want to be
+			local vel = root.AssemblyLinearVelocity
+			local miss = Vector3.new(leaping.pos.X - root.Position.X - vel.X * air, 0, leaping.pos.Z - root.Position.Z - vel.Z * air).Magnitude
+			if grounded and now - leaping.start > 0.12 or now - leaping.start > 1.2 or root.Position.Y < leaping.pos.Y - 2 or now - leaping.start > 0.08 and miss > 2.2 + 45 * air * air then
 				leaping = nil
 			else
 				making = true
 			end
+		end
+		if making and not grounded then
+			steer(humanoid, root)
+			if enemies[1] and enemies[1].dist < 16 and store.hand and store.hand.toolType == 'sword' then
+				swing()
+			end
+			return
 		end
 		if not making and clutch(humanoid, root) then return end
 
@@ -34875,6 +35053,11 @@ run(function()
 			end
 		end
 
+		-- Swing whenever someone is in reach, whatever else we're doing
+		if closestEnemy() < 16 and store.hand and store.hand.toolType == 'sword' then
+			swing()
+		end
+
 		local homeDist = (home - root.Position).Magnitude
 		pcall(useChests, root, homeDist < 80)
 
@@ -34882,14 +35065,40 @@ run(function()
 		if noticed and healthPart * 100 < RetreatHP.Value and enemy.health > 35 and enemy.win < 1.2 and bedDist > 30 and now > cornered then
 			runUntil = now + 2.5
 		end
+		-- Keep running until we lost them or got health back, instead of turning around halfway
+		if runUntil > now - 0.5 and healthPart < 0.6 and enemy and enemy.dist < 55 and now > cornered then
+			runUntil = math.max(runUntil, now + 0.6)
+		end
 		if now < runUntil and enemy and enemy.dist < 60 and not (enemy.dist < 16 and enemy.health <= 35) then
-			state = 'Running away'
 			table.clear(danger)
+			local height = towerFrom and root.Position.Y - towerFrom or 0
+			-- Too close to outrun: go up instead, they can't reach us there
+			if height > 17 then
+				towerTop = towerTop or now
+			elseif height < 8 then
+				towerTop = nil
+			end
+			if towerTop and enemy.pos.Y < root.Position.Y - 8 then
+				state = 'Safe up here'
+				stopMoving()
+				-- Rested enough: carry on from up here, over their heads
+				if now - towerTop > 5 or healthPart > 0.6 then
+					runUntil, towerTop, towerFrom = 0, nil, nil
+					cornered, ignoreUntil = now + 8, now + 8
+				end
+				return
+			elseif (towerFrom or enemy.dist < 12) and countBlocks() >= (towerFrom and 1 or 7) and not towerTop and enemy.pos.Y < root.Position.Y + 4 then
+				state = 'Building up'
+				towerFrom = towerFrom or root.Position.Y
+				towerUp(humanoid, root)
+				return
+			end
+			towerTop = nil
+			towerFrom = nil
+			state = 'Running away'
 			local vel = root.AssemblyLinearVelocity
 			local flatVel = Vector3.new(vel.X, 0, vel.Z)
-			if flatVel.Magnitude > 4 then
-				wallBehind(root, flatVel.Unit, true)
-			end
+			wallBehind(root, flatVel.Magnitude > 4 and flatVel.Unit or Vector3.zero, true)
 			local away = Vector3.new(root.Position.X - enemy.pos.X, 0, root.Position.Z - enemy.pos.Z)
 			local toHome = Vector3.new(home.X - root.Position.X, 0, home.Z - root.Position.Z)
 			if homeDist > 25 and (away.Magnitude < 0.1 or away.Unit:Dot(toHome.Unit) > -0.3) then
@@ -34920,6 +35129,8 @@ run(function()
 			return
 		end
 
+		towerFrom = nil
+
 		-- Outnumbered or outmatched on the way to their bed: build over them instead of trading hits
 		local over = false
 		table.clear(danger)
@@ -34942,8 +35153,9 @@ run(function()
 		-- Already above them: keep going
 		local above = over and root.Position.Y > enemy.pos.Y + 5
 
-		if noticed and not above and now >= ignoreUntil and not (over and enemy.dist > 10) and (enemy.dist < 14 or lineSafe(root.Position, enemy.pos) and (enemy.dist < 20 or enemy.win > 0.7)) then
+		if noticed and not above and now >= ignoreUntil and not (over and enemy.dist > 10) and (enemy.dist < 14 or now - lastFight < 1.2 and enemy.dist < 22 or lineSafe(root.Position, enemy.pos) and (enemy.dist < 20 or enemy.win > 0.7)) then
 			holdStart = nil
+			lastFight = now
 			-- Getting nowhere with this one: stop and go for the bed
 			if fightWith ~= enemy.ent.Player or enemy.health < fightHealth - 8 then
 				fightWith, fightStart, fightHealth = enemy.ent.Player, now, enemy.health
@@ -35099,9 +35311,7 @@ run(function()
 		end
 		local vel = root.AssemblyLinearVelocity
 		local flatVel = Vector3.new(vel.X, 0, vel.Z)
-		if flatVel.Magnitude > 4 then
-			wallBehind(root, flatVel.Unit)
-		end
+		wallBehind(root, flatVel.Magnitude > 4 and flatVel.Unit or Vector3.zero)
 		goTo(humanoid, root, goal - Vector3.new(0, 3, 0), theirBed and 3.5 or 2)
 	end
 
