@@ -690,4 +690,58 @@ run(function()
 		Tooltip = 'Automatically opens lucky crates, piston inspired!'
 	})
 end)
-	
+
+-- Queues Duels from the lobby, so AutoDuels keeps going when a match sends us back here
+run(function()
+	local AutoDuels
+	local Delay
+	local DUELS_QUEUE = 'bedwars_duels'
+
+	AutoDuels = vape.Categories.Utility:CreateModule({
+		Name = 'AutoDuels',
+		Function = function(callback)
+			if callback then
+				local nextTry = os.clock() + Delay.Value
+				local wasQueued = false
+				local warned = false
+				repeat
+					local ok, party = pcall(function()
+						return bedwars.Store:getState().Party
+					end)
+					if ok and party and party.queueState then
+						if party.queueState ~= 0 then
+							wasQueued = true
+						elseif wasQueued then
+							-- We left the queue. Wait a bit, so there's time to turn this off
+							wasQueued = false
+							nextTry = os.clock() + 20
+							notif('AutoDuels', 'Left the queue. Queueing again in 20 seconds, turn this off to stop.', 8)
+						elseif os.clock() >= nextTry then
+							nextTry = os.clock() + 3
+							if party.leader and party.leader.userId ~= lplr.UserId then
+								if not warned then
+									warned = true
+									notif('AutoDuels', 'Only the party leader can queue.', 8, 'warning')
+								end
+							else
+								pcall(function()
+									bedwars.QueueController:joinQueue(DUELS_QUEUE)
+								end)
+							end
+						end
+					end
+					task.wait(0.5)
+				until not AutoDuels.Enabled
+			end
+		end,
+		Tooltip = 'Queues Duels by itself when you are in the lobby.'
+	})
+	Delay = AutoDuels:CreateSlider({
+		Name = 'Wait before queueing',
+		Min = 1,
+		Max = 30,
+		Default = 5,
+		Suffix = 's',
+		Tooltip = 'Time to turn it off when you want to stay in the lobby'
+	})
+end)
