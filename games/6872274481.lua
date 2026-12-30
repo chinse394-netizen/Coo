@@ -1200,6 +1200,22 @@ run(function()
 			}
 		elseif remoteName == 'StepOnSnapTrap' and TrapDisabler.Enabled then
 			return {SendToServer = function() end}
+		elseif remoteName == 'ConsumeItem' and store.fastConsume then
+			-- FastConsume: keep asking if the first request was too early
+			return {
+				instance = call.instance,
+				CallServer = function(_, ...)
+					return call:CallServer(...)
+				end,
+				CallServerAsync = function(_, data, ...)
+					local promise = call:CallServerAsync(data, ...)
+					local fast = store.fastConsume
+					if fast and promise and store.hand and data.item == store.hand.tool then
+						task.spawn(fast.retry, call, data, promise, fast.deadline)
+					end
+					return promise
+				end
+			}
 		elseif remoteName == 'PaladinAbilityRequest' and store.getLaniTarget then
 			-- AutoLani: send the player you picked instead of whoever the camera is on
 			return {
@@ -13362,65 +13378,68 @@ end)
 	
 run(function()
 	local Value
-	local oldclickhold, oldshowprogress
-	
-	local FastConsume = vape.Categories.Inventory:CreateModule({
+	local oldStartClick
+	-- Items the server kept refusing early. These go back to normal speed
+	local refused = {}
+	local session = 0
+	local consumedAt = 0
+
+	-- Asks again until the server lets the item through. It may say no when you ask too early
+	local function retry(call, data, first, deadline)
+		local id = session
+		local sentAt = os.clock()
+		local tool = data.item
+		local name = tool.Name
+		local amount = tool:GetAttribute('Amount')
+		local success, result = first:await()
+		while true do
+			if success and result then break end
+			task.wait(0.08)
+			if consumedAt >= sentAt or not tool.Parent or tool:GetAttribute('Amount') ~= amount then break end
+			-- You let go of the item, used something else or died
+			if session ~= id or not store.hand or store.hand.tool ~= tool or not entitylib.isAlive then return end
+			if os.clock() > deadline then
+				refused[name] = (refused[name] or 0) + 1
+				if refused[name] == 2 then
+					notif('FastConsume', 'The server will not let '..name..' go faster, using normal speed for it', 5, 'alert')
+				end
+				return
+			end
+			success, result = pcall(call.CallServer, call, data)
+		end
+		refused[name] = nil
+	end
+
+	local FastConsume
+	FastConsume = vape.Categories.Inventory:CreateModule({
 		Name = 'FastConsume',
 		Function = function(callback)
 			if callback then
-				oldclickhold = bedwars.ClickHold.startClick
-				oldshowprogress = bedwars.ClickHold.showProgress
-				bedwars.ClickHold.startClick = function(self)
-					self.startedClickTime = tick()
-					local handle = self:showProgress()
-					local clicktime = self.startedClickTime
-					bedwars.RuntimeLib.Promise.defer(function()
-						task.wait(self.durationSeconds * (Value.Value / 40))
-						if handle == self.handle and clicktime == self.startedClickTime and self.closeOnComplete then
-							self:hideProgress()
-							if self.onComplete then self.onComplete() end
-							if self.onPartialComplete then self.onPartialComplete(1) end
-							self.startedClickTime = -1
-						end
-					end)
+				table.clear(refused)
+				oldStartClick = bedwars.ClickHold.startClick
+				bedwars.ClickHold.startClick = function(self, ...)
+					-- Only things that finish by themselves, so charging weapons stay normal
+					if self.closeOnComplete then
+						local tool = store.hand and store.hand.tool
+						local full = self.fullDuration or self.durationSeconds
+						local slow = tool and (refused[tool.Name] or 0) >= 2
+						self.fullDuration = full
+						self.durationSeconds = slow and full or math.max(full * (Value.Value / 100), 0.03)
+						session += 1
+						store.fastConsume = {deadline = os.clock() + full + 0.6, retry = retry}
+					end
+					return oldStartClick(self, ...)
 				end
-	
-				bedwars.ClickHold.showProgress = function(self)
-					local roact = debug.getupvalue(oldshowprogress, 1)
-					local countdown = roact.mount(roact.createElement('ScreenGui', {}, { roact.createElement('Frame', {
-						[roact.Ref] = self.wrapperRef,
-						Size = UDim2.new(),
-						Position = UDim2.fromScale(0.5, 0.55),
-						AnchorPoint = Vector2.new(0.5, 0),
-						BackgroundColor3 = Color3.fromRGB(0, 0, 0),
-						BackgroundTransparency = 0.8
-					}, { roact.createElement('Frame', {
-						[roact.Ref] = self.progressRef,
-						Size = UDim2.fromScale(0, 1),
-						BackgroundColor3 = Color3.new(1, 1, 1),
-						BackgroundTransparency = 0.5
-					}) }) }), lplr:FindFirstChild('PlayerGui'))
-	
-					self.handle = countdown
-					local sizetween = tweenService:Create(self.wrapperRef:getValue(), TweenInfo.new(0.1), {
-						Size = UDim2.fromScale(0.11, 0.005)
-					})
-					local countdowntween = tweenService:Create(self.progressRef:getValue(), TweenInfo.new(self.durationSeconds * (Value.Value / 100), Enum.EasingStyle.Linear), {
-						Size = UDim2.fromScale(1, 1)
-					})
-	
-					sizetween:Play()
-					countdowntween:Play()
-					table.insert(self.tweens, countdowntween)
-					table.insert(self.tweens, sizetween)
-					
-					return countdown
-				end
+				FastConsume:Clean(bedwars.Client:Get('ItemConsumed'):Connect(function(entity)
+					if entity == lplr or entity == lplr.Character then
+						consumedAt = os.clock()
+					end
+				end))
 			else
-				bedwars.ClickHold.startClick = oldclickhold
-				bedwars.ClickHold.showProgress = oldshowprogress
-				oldclickhold = nil
-				oldshowprogress = nil
+				session += 1
+				store.fastConsume = nil
+				bedwars.ClickHold.startClick = oldStartClick
+				oldStartClick = nil
 			end
 		end,
 		Tooltip = 'Use/Consume items quicker.'
@@ -13428,7 +13447,8 @@ run(function()
 	Value = FastConsume:CreateSlider({
 		Name = 'Multiplier',
 		Min = 0,
-		Max = 100
+		Max = 100,
+		Tooltip = 'How much of the normal eating time to wait. 0 is fastest, 100 is normal'
 	})
 end)
 	
@@ -19654,6 +19674,7 @@ run(function()
 	local Player
 	local oldUseAbility
 	local hookedController
+	local startedEarly
 	-- Who you clicked. The list drops people for a moment when teams change, which reset it to None
 	local picked = {}
 
@@ -19671,7 +19692,8 @@ run(function()
 		local session = controller.sessionId
 		local arrived = false
 		local connection = bedwars.Client:Get('PaladinTeleport'):Connect(function(data)
-			if data.player == lplr then
+			-- The same event also plays when you go up, so only count the landing
+			if data.player == lplr and not data.ascend then
 				arrived = true
 			end
 		end)
@@ -19680,14 +19702,14 @@ run(function()
 		while AutoLani.Enabled and controller.isAngel and controller.sessionId == session and not arrived do
 			local target = getTarget()
 			if not target then break end
-			if os.clock() - started > 1.5 then
+			if os.clock() - started > 2.3 then
 				-- Still nothing, so end the flight the way the game does. This also sends your pick
 				controller:cleanUp()
 				break
 			end
 			-- Asks again only if the server wasn't ready for the first one
 			if os.clock() >= nextSend then
-				nextSend = os.clock() + 0.15
+				nextSend = os.clock() + 0.1
 				bedwars.Client:Get('PaladinAbilityRequest'):SendToServer({target = target})
 			end
 			task.wait()
@@ -19716,6 +19738,11 @@ run(function()
 				oldUseAbility = controller.useAbility
 				-- The game calls this when the scepter is used up and you start flying
 				controller.useAbility = function(self, ...)
+					-- We already started this flight, so skip the late one from the game
+					if startedEarly and os.clock() - startedEarly < 1.5 then
+						startedEarly = nil
+						return
+					end
 					local result = oldUseAbility(self, ...)
 					local target, name = getTarget()
 					if target then
@@ -19729,7 +19756,19 @@ run(function()
 					end
 					return result
 				end
+				-- The game waits 0.8 seconds after the scepter is used up. Start right away instead
+				AutoLani:Clean(bedwars.Client:Get('ItemConsumed'):Connect(function(entity, itemType)
+					if itemType ~= 'scepter' or (entity ~= lplr and entity ~= lplr.Character) then return end
+					if not getTarget() then return end
+					task.defer(function()
+						if not AutoLani.Enabled then return end
+						startedEarly = nil
+						controller:useAbility()
+						startedEarly = os.clock()
+					end)
+				end))
 			else
+				startedEarly = nil
 				store.getLaniTarget = nil
 				if hookedController then
 					hookedController.useAbility = oldUseAbility
