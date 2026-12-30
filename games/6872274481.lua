@@ -19877,6 +19877,8 @@ run(function()
 	local Retry
 	local controller
 	local oldTargetSelected
+	local oldTraverse
+	local SkipAnimation
 
 	local function allowed(character)
 		if Targets.Value == 'Everyone' then return true end
@@ -19918,24 +19920,54 @@ run(function()
 					end
 					return oldTargetSelected(self, player, character, ...)
 				end
+				oldTraverse = controller.traverseTeleportPath
+				-- The flight is only an effect. Look at your target until the server moves you
+				controller.traverseTeleportPath = function(self, path, player, root, duration, target)
+					if player ~= lplr or not SkipAnimation.Enabled then
+						return oldTraverse(self, path, player, root, duration, target)
+					end
+					local humanoid = target and target:FindFirstChildWhichIsA('Humanoid')
+					if humanoid then
+						gameCamera.CameraSubject = humanoid
+					end
+					root.Anchored = true
+					task.wait(math.max(duration, 0))
+					self.hatterTarget = nil
+					self:resetPeekingEffects()
+				end
+				FastUmbra:Clean(bedwars.Client:Get('HatterChannelTeleport'):Connect(function(data)
+					if data.player ~= lplr or not SkipAnimation.Enabled then return end
+					task.defer(function()
+						local maid = controller and controller.teleportChannelMaid[lplr.UserId]
+						if maid then
+							maid:DoCleaning()
+						end
+					end)
+				end))
 			else
 				if controller and oldTargetSelected then
 					controller.handleTargetSelected = oldTargetSelected
+					controller.traverseTeleportPath = oldTraverse
 				end
-				controller, oldTargetSelected = nil, nil
+				controller, oldTargetSelected, oldTraverse = nil, nil, nil
 			end
 		end,
 		Tooltip = 'Umbra kit: teleports the moment your hat lands on someone'
 	})
 	Targets = FastUmbra:CreateDropdown({
-		Name = 'Teleport to',
-		List = {'Everyone', 'Enemies', 'Teammates'},
+		Name = 'TP to',
+		List = {'Teammates', 'Enemies', 'Everyone'},
 		Tooltip = 'Who to teleport to by itself. You can still press the button for anyone else'
 	})
 	Retry = FastUmbra:CreateToggle({
 		Name = 'Try again if stopped',
 		Default = true,
 		Tooltip = 'Teleports again as soon as it can if something stops it'
+	})
+	SkipAnimation = FastUmbra:CreateToggle({
+		Name = 'Skip animation',
+		Default = true,
+		Tooltip = 'Hides the start and flying animations and shows your target instead'
 	})
 end)
 
