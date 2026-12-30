@@ -19872,6 +19872,74 @@ run(function()
 end)
 
 run(function()
+	local FastUmbra
+	local Targets
+	local Retry
+	local controller
+	local oldTargetSelected
+
+	local function allowed(character)
+		if Targets.Value == 'Everyone' then return true end
+		local player = playersService:GetPlayerFromCharacter(character)
+		local teammate = player and player:GetAttribute('Team') == lplr:GetAttribute('Team') or false
+		return teammate == (Targets.Value == 'Teammates')
+	end
+
+	-- Presses Teleport on the first frame the game allows it
+	local function teleport(character)
+		local pressed = false
+		while FastUmbra.Enabled and controller and controller.hatterTarget == character and entitylib.isAlive do
+			-- The game turns this off while you teleport, and back on if the teleport gets stopped
+			if controller.hatterCanUseAbilities then
+				if pressed and not Retry.Enabled then return end
+				if bedwars.AbilityController:canUseAbility('HATTER_TELEPORT', {disableBlockedAbilityAlert = true}) then
+					pressed = true
+					bedwars.AbilityController:useAbility('HATTER_TELEPORT')
+				end
+			end
+			task.wait()
+		end
+	end
+
+	FastUmbra = vape.Categories.Kits:CreateModule({
+		Name = 'FastUmbra',
+		Function = function(callback)
+			if callback then
+				controller = bedwars.Knit.Controllers.HatterController
+				if not controller then
+					notif('FastUmbra', 'Could not find the Umbra kit in the game', 5, 'alert')
+					return
+				end
+				oldTargetSelected = controller.handleTargetSelected
+				-- The game calls this when a hat lands on someone
+				controller.handleTargetSelected = function(self, player, character, ...)
+					if player == lplr and character and allowed(character) then
+						task.defer(teleport, character)
+					end
+					return oldTargetSelected(self, player, character, ...)
+				end
+			else
+				if controller and oldTargetSelected then
+					controller.handleTargetSelected = oldTargetSelected
+				end
+				controller, oldTargetSelected = nil, nil
+			end
+		end,
+		Tooltip = 'Umbra kit: teleports the moment your hat lands on someone'
+	})
+	Targets = FastUmbra:CreateDropdown({
+		Name = 'Teleport to',
+		List = {'Everyone', 'Enemies', 'Teammates'},
+		Tooltip = 'Who to teleport to by itself. You can still press the button for anyone else'
+	})
+	Retry = FastUmbra:CreateToggle({
+		Name = 'Try again if stopped',
+		Default = true,
+		Tooltip = 'Teleports again as soon as it can if something stops it'
+	})
+end)
+
+run(function()
 	local AutoMarina
 	local Range
 	
