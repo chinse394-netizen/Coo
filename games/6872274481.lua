@@ -19666,23 +19666,39 @@ run(function()
 		return humanoid and humanoid.Health > 0 and player or nil, name
 	end
 
-	-- Presses the teleport the same way you would. The game then sends who to go to, and we swap in your pick
+	-- Sends the teleport the moment you're in the air. Pressing the ability first made it wait a full second
 	local function teleport(controller)
 		local session = controller.sessionId
-		local pressed
-		local started = os.clock()
-		while AutoLani.Enabled and controller.isAngel and controller.sessionId == session do
-			if not getTarget() then return end
-			if not pressed and bedwars.AbilityController:canUseAbility('PALADIN_ABILITY', {disableBlockedAbilityAlert = true}) then
-				pressed = os.clock()
-				bedwars.AbilityController:useAbility('PALADIN_ABILITY')
+		local arrived = false
+		local connection = bedwars.Client:Get('PaladinTeleport'):Connect(function(data)
+			if data.player == lplr then
+				arrived = true
 			end
-			if os.clock() - (pressed or started) > 1 then
-				-- The game never answered the press, so finish the flight ourselves. This also sends your pick
+		end)
+		local started = os.clock()
+		local nextSend = 0
+		while AutoLani.Enabled and controller.isAngel and controller.sessionId == session and not arrived do
+			local target = getTarget()
+			if not target then break end
+			if os.clock() - started > 1.5 then
+				-- Still nothing, so end the flight the way the game does. This also sends your pick
 				controller:cleanUp()
-				return
+				break
+			end
+			-- Asks again only if the server wasn't ready for the first one
+			if os.clock() >= nextSend then
+				nextSend = os.clock() + 0.15
+				bedwars.Client:Get('PaladinAbilityRequest'):SendToServer({target = target})
 			end
 			task.wait()
+		end
+		connection:Disconnect()
+		if arrived and controller.isAngel and controller.sessionId == session then
+			-- Same cleanup the game does after a teleport
+			contextActionService:UnbindAction('Paladin Ability')
+			controller:destroyAngel()
+			controller:removeTarget()
+			controller.maid:DoCleaning()
 		end
 	end
 
@@ -19703,7 +19719,11 @@ run(function()
 					local result = oldUseAbility(self, ...)
 					local target, name = getTarget()
 					if target then
-						task.delay(Delay.Value, teleport, self)
+						if Delay.Value > 0 then
+							task.delay(Delay.Value, teleport, self)
+						else
+							task.spawn(teleport, self)
+						end
 					else
 						notif('AutoLani', name and name..' is dead or left' or 'Pick a teammate in Selected Player first', 4, 'alert')
 					end
