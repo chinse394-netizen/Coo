@@ -6813,6 +6813,29 @@ run(function()
 		return inputService.TouchEnabled and gameCamera.ViewportSize / 2 or inputService:GetMouseLocation()
 	end
 
+	-- Who we aimed at last. Two people close together used to swap back and forth, which made the aim shake
+	local LastTarget
+	local LastTargetTime = 0
+	local function KeepTarget(list)
+		local best = list[1]
+		if not best or best.Entity == LastTarget or os.clock() - LastTargetTime > 0.5 then return end
+		for i, entry in list do
+			if entry.Entity == LastTarget then
+				-- Only swap when the new one is clearly better
+				local close
+				if Sort.Value == 'Distance' then
+					close = best.World >= 0 and entry.World <= best.World + 4
+				else
+					close = best.Magnitude >= 0 and entry.Magnitude <= best.Magnitude + 40
+				end
+				if close then
+					table.insert(list, 1, table.remove(list, i))
+				end
+				return
+			end
+		end
+	end
+
 	-- Targets inside the FOV, best first. Coo's entity library has no per-candidate check,
 	-- so this does catsix's EntityMouse + Check: try each in order until one can be hit.
 	local function GetCandidates()
@@ -6858,6 +6881,9 @@ run(function()
 						return a.Magnitude < b.Magnitude
 					end)
 				end
+			end
+			if Sort.Value == 'Distance' or Sort.Value == 'Cursor' then
+				KeepTarget(list)
 			end
 		end
 		return list
@@ -7070,6 +7096,7 @@ run(function()
 						if not WorldMeta and Prediction.trackShot then
 							pcall(Prediction.trackShot, Candidate.RootPart)
 						end
+						LastTarget, LastTargetTime = Candidate, os.clock()
 						if targetinfo and targetinfo.Targets then
 							targetinfo.Targets[Candidate] = tick() + 1
 						end
