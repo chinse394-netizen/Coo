@@ -1233,6 +1233,7 @@ local InputDelay: number = 0.18
 local InputDelaySeen: number = 0
 local InputHistory: number = 1
 local InputFresh: number = 0.25
+local InputSeen = setmetatable({}, {__mode = "k"})
 
 UpdateInputs = function(State, Humanoid: Humanoid?, Time: number, Velocity: Vector3, Knockback)
     local Move = Humanoid and Humanoid.MoveDirection
@@ -1242,6 +1243,14 @@ UpdateInputs = function(State, Humanoid: Humanoid?, Time: number, Velocity: Vect
     end
 
     Move = Move * HorizontalMask
+    -- Coo change: Roblox doesn't send us other players' MoveDirection, so it reads 0 even while they run.
+    -- Trusting that 0 aimed with no lead for 0.25s after every turn. Only use it once it has shown real input
+    if Move.Magnitude > 0.1 then
+        InputSeen[Humanoid] = true
+    elseif not InputSeen[Humanoid] then
+        State.inputs = nil
+        return
+    end
     -- Coo change: bots (and anyone whose MoveDirection we can't see) read as "no input" while
     -- they are clearly moving. Trusting that predicted them standing still, so shots got no
     -- lead at all. After 0.25s of that, drop the inputs and lead from real movement instead.
