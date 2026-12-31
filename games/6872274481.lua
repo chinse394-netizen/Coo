@@ -33191,16 +33191,9 @@ run(function()
 		Default = true,
 		Tooltip = 'Shows how fast everyone hits and from how far (average / max).\nRed is more than a normal sword can do. Blue names are your team.'
 	})
-	RecordVideo = CheatDetector:CreateToggle({
-		Name = 'Record video',
-		Default = true,
-		Tooltip = 'Records your screen with the Roblox recorder. Keep Save Clips open to get the videos.\nRoblox mutes voice chat while it records.'
-	})
-	WholeMatch = CheatDetector:CreateToggle({
-		Name = 'Record entire match',
-		Default = true,
-		Tooltip = 'Records everything from start to end by itself. Never moves your camera.\nSave Clips keeps the parts where someone gets flagged. Turn it off if it lags, then it only records after someone gets flagged.'
-	})
+	-- Recording is off for good, so it only watches and warns
+	RecordVideo = {Enabled = false}
+	WholeMatch = {Enabled = false}
 	SaveProof = CheatDetector:CreateToggle({
 		Name = 'Save proof',
 		Default = true,
