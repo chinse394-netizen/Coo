@@ -28384,6 +28384,7 @@ run(function()
 	local HitGap
 	local UncapFPS
 	local FastHits
+	local FastCharge
 	local FastSwapDelay
 	-- When on, the timing sliders are ignored and the best tested values are used, so the
 	-- aura runs the same for everyone. Range, angle, targets and sort still use your sliders.
@@ -29118,6 +29119,13 @@ run(function()
 					-- Launch from the bow offset in front of us, facing the target
 					local shootPosition = (CFrame.new(sendPosition, rootPosition) * CFrame.new(Vector3.new(-(bowConst.RelX or 0), -(bowConst.RelY or 0), -(bowConst.RelZ or 0)))).Position
 					local speed = shot.meta.launchVelocity
+					local maxCharge = tonumber(shot.src.maxStrengthChargeSec) or 0
+					local drawTime = math.max(1, maxCharge)
+					if not FastCharge.Enabled and maxCharge > 0 then
+						-- A quick tap: no charge, so it flies as slow as the game makes an uncharged shot
+						drawTime = 0
+						speed *= tonumber(shot.src.minStrengthScalar) or 0.5
+					end
 					local gravity = shot.meta.gravitationalAcceleration or 196.2
 					-- Lead with the measured speed (works on players and NPCs), not the replicated one
 					local targetVel = getMeasuredVelocity(ent)
@@ -29152,13 +29160,13 @@ run(function()
 					end
 					-- Draw it on our screen too (separate id so it can't double-report)
 					pcall(function()
-						bedwars.ProjectileController:createLocalProjectile(shot.meta, shot.proj, shot.proj, shootPosition, httpService:GenerateGUID(true), direction * speed, {drawDurationSeconds = 1})
+						bedwars.ProjectileController:createLocalProjectile(shot.meta, shot.proj, shot.proj, shootPosition, httpService:GenerateGUID(true), direction * speed, {drawDurationSeconds = drawTime})
 					end)
 					task.spawn(function()
 						local ok, result = pcall(function()
 							return fireRemote:CallServer(shot.tool, shot.ammo, shot.proj, shootPosition, sendPosition, direction * speed, shotId, {
 								shotId = makeId(8),
-								drawDurationSec = math.max(1, shot.src.maxStrengthChargeSec or 0)
+								drawDurationSec = drawTime
 							}, workspace:GetServerTimeNow() - (pingAhead * 2) / 10)
 						end)
 						local accepted = ok and (type(result) == 'table' and result.accepted or result == true)
@@ -29770,6 +29778,11 @@ run(function()
 	FastHits = Killaura:CreateToggle({
 		Name = 'Fast hits',
 		Tooltip = 'Between sword hits, swaps to your crossbow, bow, fireball,\nsnowball, gloop or other projectile, fires it at the target\nand swaps back. Uses each item\'s own reload time.\nNPCs only get bows, never gloops or fireballs.'
+	})
+	FastCharge = Killaura:CreateToggle({
+		Name = 'Fast hits auto charge',
+		Default = false,
+		Tooltip = 'Fires bows and other charged items at full charge.\nOff fires them uncharged, which flies slower and does less damage.'
 	})
 	FastSwapDelay = Killaura:CreateSlider({
 		Name = 'Fast hits hold time',
